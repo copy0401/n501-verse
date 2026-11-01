@@ -72,6 +72,20 @@ async def read_json_capped(
         raise ValueError(f"{source} response is not JSON: {exc}") from exc
 
 
+async def read_text_capped(
+    response: LyricsResponse,
+    source: str,
+    *,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+) -> str:
+    """Return the body decoded as UTF-8 (dropping a leading BOM), refusing an oversized one."""
+    body = await read_capped(response, source, max_bytes=max_bytes)
+    try:
+        return body.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{source} response is not UTF-8: {exc}") from exc
+
+
 def decompress_capped(data: bytes, source: str) -> bytes:
     """Inflate ``data``, refusing a stream that expands past the ceiling.
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from time import time
 
@@ -54,7 +55,7 @@ class TrackOffsetStoreError(RuntimeError):
 
 
 class TrackOffsetStore:
-    """Own SQLite schema and row conversion for track timing corrections."""
+    """Own SQLite schema and row conversion, closing connections after each transaction."""
 
     def __init__(self, path: Path | None = None, max_entries: int = TRACK_OFFSET_MAX_ENTRIES) -> None:
         """Create a storage owner without opening a database connection."""
@@ -68,7 +69,7 @@ class TrackOffsetStore:
         target = self._target()
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            with self._connect(target) as connection:
+            with closing(self._connect(target)) as connection, connection:
                 self._ensure_schema(connection)
                 rows = connection.execute(
                     "SELECT track_title, track_artist, track_album, track_duration_s, "
@@ -107,7 +108,7 @@ class TrackOffsetStore:
         target = self._target()
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            with self._connect(target) as connection:
+            with closing(self._connect(target)) as connection, connection:
                 self._ensure_schema(connection)
                 connection.execute(
                     "INSERT INTO track_offsets ("
@@ -136,7 +137,11 @@ class TrackOffsetStore:
     @staticmethod
     def _connect(target: Path) -> sqlite3.Connection:
         connection = sqlite3.connect(target, timeout=3.0)
-        connection.execute("PRAGMA foreign_keys = ON")
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+        except BaseException:
+            connection.close()
+            raise
         return connection
 
     @staticmethod

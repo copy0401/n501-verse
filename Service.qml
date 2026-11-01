@@ -7,12 +7,36 @@ import "KaraokeModel.js" as KaraokeModel
 
 Item {
     id: root
-    signal stageCloseRequested()
-    // True once the gone/Stopped state has already survived one settle and a
-    // fresh status poll, so the next settle closes the Stage.
-    property bool stageClosePending: false
-
     property var shell: null
+    property bool stageRestoreStarted: false
+    property bool stageUserChanged: false
+    property var stagePendingWrite: null
+    function startStageRestore() {
+        if (!root.shell || root.stageRestoreStarted) return
+        root.stageRestoreStarted = true
+        stageStateProcess.reading = true
+        stageStateProcess.command = [root.helperPath, "stage-state", "--request-id", "0"]
+        stageStateProcess.running = true
+    }
+    function writeStageState(opened) {
+        root.stageUserChanged = true
+        if (stageStateProcess.running) {
+            root.stagePendingWrite = opened
+            return
+        }
+        stageStateProcess.reading = false
+        stageStateProcess.command = [root.helperPath, "stage-state", "--request-id", "0",
+            "--set", opened ? "open" : "closed"]
+        stageStateProcess.running = true
+    }
+    function toggleStage() {
+        if (!root.shell) return false
+        var opened = root.shell.isPluginOpen("n501.karaoke")
+        var success = opened ? root.shell.hide("n501.karaoke")
+            : root.shell.summon("n501.karaoke", "")
+        if (success) root.writeStageState(!opened)
+        return success
+    }
     property var mediaService: null
     property var fallbackMediaStatus: null
     property string state: "idle"
@@ -45,14 +69,27 @@ Item {
     property int retryCooldownMs: 3000
     readonly property bool retryAvailable: !retryCooldownTimer.running
     property string networkMode: "Auto"
+    property string stagePosition: "Bottom right"
     // False until the first configure(): no provider lookup may run on the
     // Auto/all-providers defaults before the user's settings arrive.
     property bool settingsApplied: false
     property bool neteaseEnabled: true
     property bool lrclibEnabled: true
     property bool kugouEnabled: true
+    property bool amllEnabled: true
+    property bool binilyricsEnabled: true
+    property bool unisonEnabled: true
     property string showTranslations: "On"
     property bool motionEnabled: true
+    property string translationMode: "Off"
+    property string targetLanguage: "ru"
+    property string translationStatus: ""
+    property bool targetTranslationVisible: false
+    property string translationOrigin: ""
+    property var displayLines: null
+    property var pendingTranslation: null
+    property int translationSerial: 0
+    property int translationTimeoutMs: 90000
     readonly property bool translationsVisible: root.showTranslations !== "Off"
     property int offsetMs: 0
     property var offsetKey: null
@@ -77,6 +114,9 @@ Item {
     property string cacheClearState: ""
     property int cacheClearEntries: 0
     property int cacheClearRemoved: 0
+    property bool cacheClearPending: false
+    property bool cacheClearWaitingForTranslation: false
+    property string cacheClearTrackKey: ""
     property var searchQuery: null
     property string selectedProvider: ""
     property string selectedSongId: ""
@@ -140,23 +180,14 @@ Item {
         if (host && host.isPlaying === true) root.heldPlayer = host
     }
     onHostActivePlayerChanged: root.syncHeldPlayer()
-    onActivePlayerChanged: root.scheduleStageCloseCheck()
-    // A Stage opened with no player, or with a Stopped one, must not sit
-    // there empty: the same settled check runs as soon as it opens.
-    function requestStageCloseCheck() { root.scheduleStageCloseCheck() }
-    // Any player change restarts the settle: only a gone/Stopped state that
-    // survives it (and a fresh media-status poll) closes the Stage.
-    function scheduleStageCloseCheck() {
-        stageClosePending = false
-        stageCloseTimer.restart()
-    }
     Connections {
         target: root.hostActivePlayer
         ignoreUnknownSignals: true
         function onIsPlayingChanged() { root.syncHeldPlayer() }
     }
     readonly property string trackKey: root.currentTrackKey()
-    readonly property var lines: document && Array.isArray(document.lines) ? document.lines : []
+    readonly property var lines: root.displayLines !== null ? root.displayLines
+        : (root.document && Array.isArray(root.document.lines) ? root.document.lines : [])
     readonly property string timingDetail: root.timing === "none" ? "unsynced"
         : root.timing === "instrumental" ? "instrumental"
         : KaraokeModel.timingDetail(root.lines)
@@ -374,6 +405,7 @@ Item {
             root.pendingResolutionSteps = []
             root.resolutionVisible = false
         }
+        root.resetTranslation()
         root.state = target
         root.publishProjectionSnapshot(root.neutralProjectionSnapshot(0))
         root.document = null
@@ -413,20 +445,26 @@ Item {
     }
 
     function enabledProviders() {
-        var list = []
-        if (root.neteaseEnabled === true) list.push("netease")
-        if (root.lrclibEnabled === true) list.push("lrclib")
-        if (root.kugouEnabled === true) list.push("kugou")
-        return list.join(",")
+        return root.providerIds().filter(root.providerEnabled).join(",")
     }
 
     function configure(options) {
         var opts = options && typeof options === "object" ? options : {}
         var network = opts.networkMode === "Offline" ? "Offline" : "Auto"
+        var position = opts.stagePosition
+        if (position !== "Bottom right" && position !== "Bottom left"
+                && position !== "Top right" && position !== "Top left"
+                && position !== "Bottom centre") position = "Bottom right"
+        var amll = root.normalizeBool(opts.amllEnabled, true)
         var netease = root.normalizeBool(opts.neteaseEnabled, true)
+        var binilyrics = root.normalizeBool(opts.binilyricsEnabled, true)
         var lrclib = root.normalizeBool(opts.lrclibEnabled, true)
         var kugou = root.normalizeBool(opts.kugouEnabled, true)
+        var unison = root.normalizeBool(opts.unisonEnabled, true)
         var showT = opts.showTranslations === "Off" ? "Off" : "On"
+        var translationMode = opts.translationMode === "DeepL" ? "DeepL" : "Off"
+        var targetLanguage = opts.targetLanguage === "English" ? "en"
+            : opts.targetLanguage === "Chinese (simplified)" ? "zh-Hans" : "ru"
         var motion = root.normalizeBool(opts.motionEnabled, true)
         // Release a lookup held for the first configure one turn later. The
         // host injects the widget's `bar` before its `settings` (Bar.qml
@@ -441,26 +479,183 @@ Item {
         // `settingsApplied` gate stays as the backstop regardless, and
         // configure() itself stays idempotent so a repeat call with the same
         // values is a no-op.
+        root.stagePosition = position
         if (!root.settingsApplied) {
             root.settingsApplied = true
             Qt.callLater(root.startPending)
         }
-        if (network === root.networkMode && netease === root.neteaseEnabled
+        if (network === root.networkMode && amll === root.amllEnabled
+                && netease === root.neteaseEnabled && binilyrics === root.binilyricsEnabled
                 && lrclib === root.lrclibEnabled && kugou === root.kugouEnabled
-                && showT === root.showTranslations && motion === root.motionEnabled) return
-        var lookupChanged = network !== root.networkMode || netease !== root.neteaseEnabled
+                && unison === root.unisonEnabled
+                && showT === root.showTranslations && motion === root.motionEnabled
+                && translationMode === root.translationMode
+                && targetLanguage === root.targetLanguage) return
+        var lookupChanged = network !== root.networkMode || amll !== root.amllEnabled
+            || netease !== root.neteaseEnabled || binilyrics !== root.binilyricsEnabled
             || lrclib !== root.lrclibEnabled || kugou !== root.kugouEnabled
+            || unison !== root.unisonEnabled
+        var translationChanged = showT !== root.showTranslations
+            || translationMode !== root.translationMode || targetLanguage !== root.targetLanguage
         root.networkMode = network
+        root.amllEnabled = amll
         root.neteaseEnabled = netease
+        root.binilyricsEnabled = binilyrics
         root.lrclibEnabled = lrclib
         root.kugouEnabled = kugou
+        root.unisonEnabled = unison
         root.showTranslations = showT
         root.motionEnabled = motion
+        root.translationMode = translationMode
+        root.targetLanguage = targetLanguage
+        if (translationChanged && !lookupChanged) root.requestTranslation()
         if (!lookupChanged) return
         root.clearSearchState()
         root.invalidateCurrentFetch()
     }
 
+    function resetTranslation() {
+        root.translationSerial += 1
+        root.pendingTranslation = null
+        translationWatchdog.stop()
+        if (!root.cacheClearWaitingForTranslation) translationDrain.stop()
+        if (translationProcess.running) translationProcess.running = false
+        root.translationStatus = ""
+        root.targetTranslationVisible = false
+        root.translationOrigin = ""
+        root.displayLines = null
+    }
+
+    function requestTranslation() {
+        root.translationSerial += 1
+        root.pendingTranslation = null
+        translationWatchdog.stop()
+        if (!root.cacheClearWaitingForTranslation) translationDrain.stop()
+        if (translationProcess.running) translationProcess.running = false
+        root.translationStatus = ""
+        root.targetTranslationVisible = false
+        root.translationOrigin = ""
+        var document = root.document
+        var originals = document && Array.isArray(document.lines) ? document.lines : []
+        if (root.translationMode !== "DeepL" || !root.translationsVisible) {
+            root.displayLines = null
+            root.performProjection(true)
+            return
+        }
+        root.displayLines = originals.map(function(line) {
+            return Object.assign({}, line, {translation: ""})
+        })
+        root.performProjection(true)
+        if (root.cacheClearPending && root.trackKey === root.cacheClearTrackKey) return
+        if (!root.settingsApplied || root.state !== "ready" || !document
+                || root.trackKey !== root.generationTrackKey) return
+        if ((document.sourceKind !== "cache" && document.sourceKind !== "network")
+                || document.provider === "local") {
+            root.translationStatus = "DeepL skips local lyrics"
+            return
+        }
+        if (originals.length > 256 || !originals.every(function(line) {
+                return line && typeof line.text === "string" && root.codePointLength(line.text) <= 4096
+            })) {
+            root.translationStatus = "DeepL skips long lyrics"
+            return
+        }
+        if (typeof document.provider !== "string" || document.provider === ""
+                || originals.length === 0
+                || !originals.some(function(line) { return line.text.trim() !== "" })) return
+        root.pendingTranslation = {
+            serial: root.translationSerial, lines: originals, key: root.trackKey,
+            generation: root.requestGeneration, target: root.targetLanguage,
+            payload: {schemaVersion: 1, requestId: root.requestGeneration,
+                provider: document.provider,
+                providerSongId: typeof document.providerSongId === "string" ? document.providerSongId : null,
+                sourceKind: document.sourceKind === "cache" ? "cache" : "network",
+                targetLanguage: root.targetLanguage,
+                network: root.networkMode === "Offline" ? "off" : "auto",
+                lines: originals.map(function(line) {
+                    var result = {text: line.text}
+                    if (line.translations !== undefined) result.translations = line.translations
+                    return result
+                })}
+        }
+        if (!root.cacheClearPending && !translationProcess.running && (!translationProcess.started
+                || translationProcess.exited || translationProcess.completed)) root.startTranslation()
+    }
+
+    function startTranslation() {
+        var request = root.pendingTranslation
+        if (!request || root.cacheClearPending || translationProcess.running) return
+        root.pendingTranslation = null
+        translationProcess.activeSerial = request.serial
+        translationProcess.request = request
+        translationProcess.started = false
+        translationProcess.exited = false
+        translationProcess.completed = false
+        translationProcess.output = ""
+        translationProcess.timedOut = false
+        if (translationProcess.collector) translationProcess.collector.destroy()
+        translationProcess.collector = translationCollectorFactory.createObject(translationProcess,
+            {expectedSerial: request.serial})
+        translationProcess.stdout = translationProcess.collector
+        translationProcess.stdinEnabled = true
+        translationProcess.command = [root.helperPath, "translate", "--request-id",
+            String(request.generation)]
+        translationProcess.running = true
+        translationWatchdog.restart()
+    }
+
+    function finishTranslation() {
+        if (translationProcess.started && !translationProcess.exited) return
+        if (translationProcess.completed) return
+        translationProcess.completed = true
+        translationWatchdog.stop()
+        translationDrain.stop()
+        var request = translationProcess.request
+        if (request && request.serial === root.translationSerial
+                && root.document && request.lines === root.document.lines && request.key === root.trackKey
+                && request.generation === root.requestGeneration
+                && request.target === root.targetLanguage && root.state === "ready"
+                && root.translationMode === "DeepL" && root.translationsVisible) {
+            var response = null
+            try { response = JSON.parse(translationProcess.output.trim()) } catch (error) {}
+            var original = request.lines
+            if (translationProcess.exitCode === 0 && response && response.schemaVersion === 1
+                    && response.requestId === request.generation
+                    && response.targetLanguage === request.target
+                    && response.status === "ready"
+                    && ["provider", "deepl"].indexOf(response.origin) >= 0
+                    && Array.isArray(response.lines) && response.lines.length === original.length
+                    && response.lines.every(function(text, index) {
+                        return typeof text === "string" && root.codePointLength(text) <= 4096
+                            && (!original[index].text.trim() ? text === "" : true)
+                    }) && response.lines.some(function(text) { return text.trim() !== "" })
+                    ) {
+                root.displayLines = original.map(function(line, index) {
+                    return Object.assign({}, line, {translation: response.lines[index]})
+                })
+                root.targetTranslationVisible = true
+                root.translationOrigin = response.origin
+                root.translationStatus = ""
+                root.performProjection(true)
+            } else {
+                var token = response && typeof response.error === "string" ? response.error : ""
+                root.translationStatus = token === "no_key" ? "DeepL key not configured"
+                    : token === "deepl_403" ? "DeepL key rejected"
+                    : token === "deepl_456" ? "DeepL quota reached"
+                    : token === "offline" ? "DeepL unavailable offline"
+                    : token === "same_language" ? "Already in target language"
+                    : token === "translation_timeout" || translationProcess.timedOut
+                        ? "DeepL translation timed out"
+                    : token === "too_long" ? "DeepL lyrics too long"
+                    : "DeepL translation unavailable"
+            }
+        }
+        if (root.cacheClearWaitingForTranslation) {
+            root.dispatchConfirmedCacheClear()
+            return
+        }
+        if (root.pendingTranslation && !root.cacheClearPending) Qt.callLater(root.startTranslation)
+    }
     function cancelFetchProcess() {
         if (lyricProcess.running) {
             lyricProcess.cancelled = true
@@ -567,7 +762,7 @@ Item {
             "--title", request.title, "--artist", request.artist,
             "--album", request.album,
             "--network", typeof request.network === "string" && request.network !== "" ? request.network : "auto",
-            "--providers", typeof request.providers === "string" ? request.providers : "netease,lrclib,kugou"
+            "--providers", typeof request.providers === "string" ? request.providers : root.providerIds().join(",")
         ]
         if (request.duration !== null && request.duration !== undefined)
             lyricProcess.command.push("--duration", String(request.duration))
@@ -737,6 +932,7 @@ Item {
         if (kind === "clear-cache") {
             if (!wasCancelled) root.recordDiagnostic(kind, "helper_unavailable", -1, "",
                 root.elapsedFor(actionProcess), [])
+            root.completeCacheClearFence()
             root.cacheClearState = wasCancelled ? "" : "error"
             return
         }
@@ -845,13 +1041,23 @@ Item {
     }
 
     function providerIds() {
+        return ["amll", "netease", "binilyrics", "lrclib", "kugou", "unison"]
+    }
+
+    function searchProviderIds() {
         return ["netease", "lrclib", "kugou"]
+    }
+
+    function providerEnabled(provider) {
+        return ({amll: root.amllEnabled, netease: root.neteaseEnabled,
+            binilyrics: root.binilyricsEnabled, lrclib: root.lrclibEnabled,
+            kugou: root.kugouEnabled, unison: root.unisonEnabled})[provider] === true
     }
 
     function searchAvailable(provider) {
         var revision = root.searchCooldownRevision
         if (!root.settingsApplied || root.networkMode === "Offline") return false
-        if (root.providerIds().indexOf(provider) < 0) return false
+        if (root.searchProviderIds().indexOf(provider) < 0) return false
         if (root.enabledProviders().split(",").indexOf(provider) < 0) return false
         var last = root.searchCooldowns[provider] || 0
         if (Date.now() - last < root.searchCooldownMs) return false
@@ -1012,7 +1218,7 @@ Item {
         if (!Array.isArray(caps.search)) return false
         for (var i = 0; i < caps.search.length; i++) {
             if (typeof caps.search[i] !== "string"
-                    || ["netease", "lrclib", "kugou"].indexOf(caps.search[i]) < 0) return false
+                    || root.searchProviderIds().indexOf(caps.search[i]) < 0) return false
         }
         return true
     }
@@ -1110,7 +1316,47 @@ Item {
 
     function confirmCacheClear() {
         if (root.cacheClearState !== "confirm") return
-        if (root.dispatchAction("clear-cache", [])) root.cacheClearState = "clearing"
+        root.cacheClearState = "clearing"
+        root.cacheClearPending = true
+        root.cacheClearWaitingForTranslation = true
+        root.cacheClearTrackKey = root.trackKey
+        root.translationSerial += 1
+        root.pendingTranslation = null
+        translationWatchdog.stop()
+        translationDrain.stop()
+        root.translationStatus = ""
+        root.targetTranslationVisible = false
+        root.translationOrigin = ""
+        if (root.document && root.translationMode === "DeepL" && root.translationsVisible) {
+            root.displayLines = root.document.lines.map(function(line) {
+                return Object.assign({}, line, {translation: ""})
+            })
+            root.performProjection(true)
+        }
+        if (translationProcess.running) translationProcess.running = false
+        if (translationProcess.activeSerial >= 0 && !translationProcess.completed) {
+            if (!translationProcess.exited) translationKill.restart()
+            else translationDrain.restart()
+        } else {
+            root.dispatchConfirmedCacheClear()
+        }
+    }
+
+    function dispatchConfirmedCacheClear() {
+        if (!root.cacheClearWaitingForTranslation) return
+        root.cacheClearWaitingForTranslation = false
+        if (!root.dispatchAction("clear-cache", [])) {
+            root.cacheClearState = "error"
+            root.completeCacheClearFence()
+        }
+    }
+
+    function completeCacheClearFence() {
+        if (!root.cacheClearPending) return
+        root.cacheClearPending = false
+        if (root.pendingTranslation && root.trackKey !== root.cacheClearTrackKey)
+            Qt.callLater(root.startTranslation)
+        else root.pendingTranslation = null
     }
 
     function dismissCacheClear() {
@@ -1221,6 +1467,7 @@ Item {
         root.syncOffsetFromDocument(parsed)
         root.clearSearchState()
         root.requestGeneration += 1
+        root.requestTranslation()
         root.performProjection(true)
         root.updateProjectionTimer()
     }
@@ -1278,6 +1525,7 @@ Item {
                     root.elapsedFor(actionProcess), keepAttempts)
             }
             if (kind === "clear-cache") root.cacheClearState = wasTimeout ? "error" : ""
+            if (kind === "clear-cache") root.completeCacheClearFence()
             if (kind === "capabilities") {
                 root.capabilitiesProbedAtMs = 0
                 if (wasTimeout) {
@@ -1307,6 +1555,7 @@ Item {
                 root.recordDiagnostic(kind, parsed !== null && root.validateErrorToken(parsed.error)
                     && parsed.error !== "" ? parsed.error : "invalid_response", exitCode, exitStatus,
                     root.elapsedFor(actionProcess), [])
+                root.completeCacheClearFence()
                 return
             }
             root.recordDiagnostic(kind, "", exitCode, exitStatus, root.elapsedFor(actionProcess), [])
@@ -1316,6 +1565,7 @@ Item {
             } else {
                 root.cacheClearRemoved = parsed.removed
                 root.cacheClearState = "done"
+                root.completeCacheClearFence()
             }
             return
         }
@@ -1535,6 +1785,14 @@ Item {
         return ""
     }
 
+    function validateTranslations(variants) {
+        return Array.isArray(variants) && variants.length <= 8 && variants.every(function(item) {
+            return item && typeof item.language === "string" && item.language.length <= 64
+                && (item.language === "" || /^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$/.test(item.language))
+                && typeof item.text === "string" && root.codePointLength(item.text) <= 4096
+        })
+    }
+
     function validateResponse(response, expectedId) {
         if (!response || typeof response !== "object") return false
         if (response.schemaVersion !== 1 || response.requestId !== expectedId) return false
@@ -1560,6 +1818,7 @@ Item {
             if (!line || !root.finite(line.start) || !root.finite(line.end)
                     || line.start < 0 || line.end < line.start || line.start < previousStart
                     || typeof line.text !== "string" || typeof line.translation !== "string") return false
+            if (line.translations !== undefined && !root.validateTranslations(line.translations)) return false
             previousStart = line.start
             if (!Array.isArray(line.words)) return false
             var previousWordStart = -Infinity
@@ -1671,7 +1930,8 @@ Item {
     }
 
     function providerLabel(provider) {
-        return ({lrclib: "LRCLIB", netease: "NetEase", kugou: "Kugou"})[provider] || provider
+        return ({amll: "AMLL", netease: "NetEase", binilyrics: "BiniLyrics",
+            lrclib: "LRCLIB", kugou: "Kugou", unison: "Unison"})[provider] || provider
     }
 
     function stepPhrase(step) {
@@ -1714,7 +1974,7 @@ Item {
                 || ["local", "alias", "cache", "provider", "ranking", "retry"].indexOf(step.stage) < 0
                 || typeof step.provider !== "string" || typeof step.outcome !== "string"
                 || step.provider.length > 32 || step.outcome.length > 32
-                || (step.stage === "provider" && ["lrclib", "netease", "kugou"].indexOf(step.provider) < 0)
+                || (step.stage === "provider" && root.providerIds().indexOf(step.provider) < 0)
                 || ["checking", "query", "found", "unsynced", "instrumental", "empty", "timeout", "error", "start"].indexOf(step.outcome) < 0)
             return false
         root.resolutionSteps = root.resolutionSteps.concat([{
@@ -1788,6 +2048,7 @@ Item {
                 root.selectedCacheMode = ""
             }
             root.syncOffsetFromDocument(parsed)
+            root.requestTranslation()
             root.performProjection(true)
             root.updateProjectionTimer()
         } else {
@@ -1899,6 +2160,7 @@ Item {
         if (state === "line") {
             activeIndex = index
             current = index >= 0 ? root.lines[index] : null
+            nextLine = index + 1 < root.lines.length ? root.lines[index + 1] : null
         } else if (state === "before_first") {
             var firstStart = Math.max(0, Number(root.lines[0].start))
             leadInDuration = firstStart
@@ -1944,30 +2206,6 @@ Item {
         interval: 120
         repeat: false
         onTriggered: root.settleTrack()
-    }
-    Timer {
-        id: stageCloseTimer
-        // Player churn between tracks, and the Omarchy media-status poll
-        // (which can report hasMedia:false for a poll), both briefly look
-        // like "no player". Only a gone/Stopped state that survives a settle
-        // and a fresh status poll closes the Stage.
-        interval: 1500
-        repeat: false
-        onTriggered: {
-            var player = root.activePlayer
-            if (player && player.playbackState !== MprisPlaybackState.Stopped) {
-                root.stageClosePending = false
-                return
-            }
-            if (root.stageClosePending) {
-                root.stageClosePending = false
-                root.stageCloseRequested()
-                return
-            }
-            root.stageClosePending = true
-            root.refreshFallbackMediaStatus()
-            restart()
-        }
     }
 
 
@@ -2078,6 +2316,28 @@ Item {
             root.finalizeActionOutput()
         }
     }
+    Timer {
+        id: translationWatchdog
+        interval: root.translationTimeoutMs
+        onTriggered: {
+            translationProcess.timedOut = true
+            translationProcess.running = false
+            translationKill.restart()
+        }
+    }
+    Timer {
+        id: translationKill
+        interval: 1000
+        onTriggered: {
+            if (!translationProcess.exited && !translationProcess.completed)
+                translationProcess.signal(9)
+        }
+    }
+    Timer {
+        id: translationDrain
+        interval: 100
+        onTriggered: root.finishTranslation()
+    }
 
     Timer {
         id: lyricKillTimer
@@ -2115,6 +2375,63 @@ Item {
             waitForEnd: true
             onStreamFinished: root.acceptActionOutput(actionCollector.expectedSerial, actionCollector,
                 actionCollector.text)
+        }
+    }
+    Component {
+        id: translationCollectorFactory
+        StdioCollector {
+            id: translationCollector
+            property int expectedSerial: -1
+            waitForEnd: true
+            onStreamFinished: {
+                if (translationCollector.expectedSerial !== translationProcess.activeSerial
+                        || translationProcess.stdout !== translationCollector) return
+                translationProcess.output = translationCollector.text
+                if (translationProcess.exited) root.finishTranslation()
+            }
+        }
+    }
+
+    Process {
+        id: translationProcess
+        property int activeSerial: -1
+        property var request: null
+        property var collector: null
+        property bool started: false
+        property bool exited: false
+        property bool completed: false
+        property bool timedOut: false
+        property int exitCode: -1
+        property string output: ""
+        command: []
+        onStarted: {
+            translationProcess.started = true
+            translationProcess.timedOut = false
+            var request = translationProcess.request
+            if (!request || request.serial !== root.translationSerial) {
+                translationProcess.running = false
+                if (root.cacheClearWaitingForTranslation) translationKill.restart()
+                return
+            }
+            translationProcess.write(JSON.stringify(request.payload) + "\n")
+            translationProcess.stdinEnabled = false
+        }
+        onExited: function(code, status) {
+            translationKill.stop()
+            translationProcess.exitCode = status === 0 && !translationProcess.timedOut ? code : -1
+            translationProcess.exited = true
+            translationDrain.restart()
+        }
+        onRunningChanged: {
+            if (!translationProcess.running && !translationProcess.started
+                    && !translationProcess.exited && !translationProcess.completed) {
+                var serial = translationProcess.activeSerial
+                Qt.callLater(function() {
+                    if (serial === translationProcess.activeSerial && !translationProcess.running
+                            && !translationProcess.started && !translationProcess.exited)
+                        root.finishTranslation()
+                })
+            }
         }
     }
 
@@ -2247,6 +2564,32 @@ Item {
         }
     }
 
+    Process {
+        id: stageStateProcess
+        property bool reading: false
+        command: []
+        stdout: StdioCollector {
+            waitForEnd: true
+            onStreamFinished: {
+                if (!stageStateProcess.reading || root.stageUserChanged || !root.shell) return
+                try {
+                    var response = JSON.parse(text)
+                    if (response && response.open === true)
+                        root.shell.summon("n501.karaoke", "")
+                } catch (error) {
+                    // A missing or malformed state never prevents Service startup.
+                }
+            }
+        }
+        onExited: {
+            if (root.stagePendingWrite !== null) {
+                var opened = root.stagePendingWrite
+                root.stagePendingWrite = null
+                Qt.callLater(function() { root.writeStageState(opened) })
+            }
+        }
+    }
+
     Connections {
         target: root.shell
         ignoreUnknownSignals: true
@@ -2264,7 +2607,6 @@ Item {
         ignoreUnknownSignals: true
         function onPostTrackChanged() { root.scheduleTrackSettle() }
         function onTrackChanged() { root.scheduleTrackSettle() }
-        function onPlaybackStateChanged() { root.scheduleStageCloseCheck() }
         function onIsPlayingChanged() { root.performProjection(true); root.updateProjectionTimer() }
         function onPositionChanged() {
             root.performProjection(false)
@@ -2277,13 +2619,20 @@ Item {
     }
     onFallbackMediaStatusChanged: root.scheduleTrackSettle()
 
-    onShellChanged: root.bindMediaService()
-    onTrackKeyChanged: root.scheduleTrackSettle()
+    onShellChanged: { root.bindMediaService(); root.startStageRestore() }
+    onTrackKeyChanged: {
+        if (root.trackKey !== root.generationTrackKey) {
+            root.resetTranslation()
+            root.publishProjectionSnapshot(root.neutralProjectionSnapshot(0))
+        }
+        root.scheduleTrackSettle()
+    }
     onTimingChanged: root.updateProjectionTimer()
     onStateChanged: root.updateProjectionTimer()
 
     Component.onCompleted: {
         root.bindMediaService()
+        root.startStageRestore()
         root.syncHeldPlayer()
     }
 }

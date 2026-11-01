@@ -1,6 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import qs.Commons
+import qs.Commons as Commons
 import "KaraokeModel.js" as KaraokeModel
 
 Item {
@@ -14,11 +14,11 @@ Item {
     property string trackKey: ""
     property bool segmentEnabled: true
     property bool wrapEnabled: false
-    property color accent: Color.accent
-    property color foreground: Color.accent
-    property color muted: Color.muted
-    property string fontFamily: Style.font.family
-    property real fontSize: Style.font.body
+    property color accent: Commons.Color.accent
+    property color foreground: Commons.Color.accent
+    property color muted: Commons.Color.muted
+    property string fontFamily: Commons.Style.font.family
+    property real fontSize: Commons.Style.font.body
     readonly property color upcoming: Qt.rgba(root.foreground.r, root.foreground.g,
         root.foreground.b, 0.62)
     readonly property var paintedText: currentLayer.paintText
@@ -48,7 +48,7 @@ Item {
         ? Math.min(root.width, currentLayer.fullWidth) : 0
 
     implicitWidth: 1
-    implicitHeight: Math.max(Style.font.body, currentLayer.implicitHeight)
+    implicitHeight: Math.max(Commons.Style.font.body, currentLayer.implicitHeight)
     clip: true
 
     onCurrentSegmentChanged: {

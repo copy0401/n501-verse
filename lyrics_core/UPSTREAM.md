@@ -54,8 +54,9 @@ lyrics/cache/models.py  lyrics/cache/storage.py
   provider deadlines, and the `LyricsSession` seam remain. `LyricsTimeout`
   keeps only the total budget; a separate connection budget would also limit
   slow response headers. The opener ignores proxy environment variables as
-  upstream did. Unlike upstream, it does not follow 307/308 POST redirects;
-  no current provider sends POST requests.
+  upstream did. Unlike upstream, it does not follow 307/308 POST redirects.
+  Lyric-provider fetches use GET; opted-in DeepL translation uses this
+  transport's POST interface from the plugin-owned helper.
 
 - `lyrics/cache/storage.py` and `state/track_offset_store.py` use private
   `n501.karaoke` XDG stores instead of Kotonoha's stores.
@@ -67,7 +68,29 @@ lyrics/cache/models.py  lyrics/cache/storage.py
   listing; SQLite may update the `-shm` shared-memory reader protocol file.
 - `lyrics/lrclib.py` identifies this plugin in its `User-Agent`
   (`n501.karaoke/<version> (repo URL)`) instead of upstream's Kotonoha
-  string, as LRCLIB asks clients to identify themselves.
+  string, as LRCLIB asks clients to identify themselves. The string is
+  `lyrics/http.py`'s `USER_AGENT`, versioned from the plugin manifest and
+  shared with the AMLL, BiniLyrics and Unison sources.
+- `lyrics/netease.py` moves the search-and-match loop of `fetch_artifact`
+  into `fetch_matched(session, track, fetch_match, ...)` so AMLL can reuse
+  NetEase matching with its own per-match download; NetEase behaviour is
+  unchanged.
+- `lyrics/models.py` adds immutable, explicitly language-labelled translation
+  alternatives to each lyric line; `lyrics/translation.py` matches supported
+  target languages conservatively and clears old labels when replacing text.
+  These are plugin changes, not guarantees supplied by the Upstream Base.
+
+## Plugin-owned modules
+
+Not from upstream: `lyrics/ttml_parser.py` (TTML word spans, explicit
+translation-language alternatives, legacy translation display and repair of
+slightly out-of-order syllables), `lyrics/amll.py` (AMLL TTML DB by NetEase
+song id), `lyrics/binilyrics.py` and `lyrics/unison.py` (metadata lookups
+returning TTML or LRC). Provider evidence is in
+[`docs/research/lyrics-sources.md`](../../../docs/research/lyrics-sources.md).
+The plugin-owned `bin/karaoke-lyrics` also implements provider-first target
+selection, official DeepL requests, private credentials and a separate bounded
+generated-translation cache; these are not copied upstream modules.
 
 ## Tests
 
@@ -82,6 +105,16 @@ the value the Upstream Base produces.
 
 HTTP requests and provider fetches are covered against a local server in
 `tests/test_lyrics_transport.py`, replacing the upstream HTTP-session tests.
+
+Plugin-specific coverage is separate from the ported upstream tests:
+`tests/test_translation.py` exercises target selection, DeepL request bounds,
+cache reuse and failures without a real account; `tests/test_karaoke_helper.py`
+and store tests cover helper serialization, raw-payload replay and persistence.
+`tests/karaoke_model.test.cjs` checks the JavaScript projection model.
+`tests/qml_smoke.py` opens native QML windows and exercises Service, Panel and
+Stage, including reachable settings, explicit consent and translation lifecycle.
+Run commands and the live-window warning are in the
+[plugin README](../README.md#verification).
 
 Not ported:
 

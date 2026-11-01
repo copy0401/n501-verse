@@ -6,11 +6,14 @@ import argparse
 import asyncio
 import importlib.util
 import json
+import hashlib
 import math
 import os
 import stat
 import sys
+import sqlite3
 import time
+import tempfile
 import urllib.parse
 from pathlib import Path
 from typing import Any, Iterable
@@ -22,6 +25,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(PLUGIN_DIR))
 
 try:
+    from lyrics_core.lyrics.payload import read_json_capped
     from lyrics_core.lyrics.http import new_lyrics_session
     from lyrics_core.lyrics.artist_grammar import performing_artist
     from lyrics_core.lyrics.match import MatchConfidence, TrackMetadata
@@ -33,6 +37,13 @@ try:
     from lyrics_core.lyrics.lrclib import parse_payload as parse_lrclib
     from lyrics_core.lyrics.kugou import fetch_artifact as fetch_kugou
     from lyrics_core.lyrics.kugou import parse_payload as parse_kugou
+    from lyrics_core.lyrics.amll import fetch_artifact as fetch_amll
+    from lyrics_core.lyrics.amll import parse_payload as parse_amll
+    from lyrics_core.lyrics.binilyrics import fetch_artifact as fetch_binilyrics
+    from lyrics_core.lyrics.binilyrics import parse_payload as parse_binilyrics
+    from lyrics_core.lyrics.unison import fetch_artifact as fetch_unison
+    from lyrics_core.lyrics.unison import parse_payload as parse_unison
+    from lyrics_core.lyrics.translation import translation_language_matches, valid_translation_language
     from lyrics_core.lyrics.cache.models import LyricsCacheMode, LyricsCacheKey
     from lyrics_core.lyrics.cache.storage import LyricsCacheStorage, cache_path
     from lyrics_core.kotonoha_import import ensure_cache_store, ensure_offset_store
@@ -106,7 +117,7 @@ OFFSET_AVAILABLE = (
 
 SCHEMA_VERSION = 1
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024
-PROVIDER_ORDER = ("netease", "lrclib", "kugou")
+PROVIDER_ORDER = ("amll", "netease", "binilyrics", "lrclib", "kugou", "unison")
 PROVIDER_SUB_BUDGET_S = 8.0
 OVERALL_DEADLINE_S = 25.0
 MAX_WARNING_ITEMS = 8
@@ -123,15 +134,420 @@ ALIAS_DIR_MODE = 0o700
 ALIAS_DB_MODE = 0o600
 OFFSET_MS_MIN = -10000
 OFFSET_MS_MAX = 10000
+TRANSLATION_CONTRACT = 1
+TRANSLATION_MAX_LINES = 256
+TRANSLATION_MAX_LINE_CHARS = 4096
+TRANSLATION_MAX_REQUEST_BYTES = 1024 * 1024
+TRANSLATION_MAX_BYTES = 128 * 1024
+TRANSLATION_MAX_RESULT_BYTES = 128 * 1024
+TRANSLATION_BATCH_TEXTS = 50
+TRANSLATION_MAX_BATCHES = 8
+TRANSLATION_DEADLINE_S = 75.0
+
+
+def _discard_translation_cache(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(descriptor)
+        current = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino)):
+            raise OSError("translation cache unavailable")
+        path.unlink()
+    finally:
+        os.close(descriptor)
+
+
+def _translation_batches(texts: list[str], target_lang: str) -> list[list[str]]:
+    base = len(json.dumps({"text": [], "target_lang": target_lang}).encode("utf-8"))
+    batches: list[list[str]] = []
+    batch: list[str] = []
+    size = base
+    for text in texts:
+        text_size = len(json.dumps(text).encode("utf-8"))
+        if batch and (len(batch) == TRANSLATION_BATCH_TEXTS
+                      or size + 2 + text_size > TRANSLATION_MAX_BYTES):
+            batches.append(batch)
+            batch = []
+            size = base
+        if size + text_size > TRANSLATION_MAX_BYTES:
+            raise ValueError("translation body too large")
+        size += text_size + (2 if batch else 0)
+        batch.append(text)
+    if batch:
+        batches.append(batch)
+    return batches
+
+
+
+
+def _translation_cache_path() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return Path(base) / "n501.karaoke" / "translations.sqlite3"
+
+
+def _deepl_key_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return Path(base) / "n501.karaoke" / "deepl-api-key"
+
+
+def _private_file(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0
+
+def _owned_regular_file(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+
+
+def _tighten_private_file(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise OSError("unsafe private file")
+        if info.st_mode & 0o077:
+            os.fchmod(descriptor, 0o600)
+    finally:
+        os.close(descriptor)
+
+
+
+def _private_directory(path: Path) -> None:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise OSError("private directory unavailable")
+
+
+def _read_deepl_key(path: Path) -> str | None:
+    if not _private_file(path):
+        return None
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return None
+        raw = os.read(descriptor, 258)
+    finally:
+        os.close(descriptor)
+    if len(raw) > 257:
+        return None
+    try:
+        value = raw.decode("ascii")
+        if value.endswith("\n"):
+            value = value[:-1]
+    except UnicodeDecodeError:
+        return None
+    if not value or len(value) > 256 or any(char.isspace() or ord(char) < 33 or ord(char) > 126
+                                             for char in value):
+        return None
+    return value
+
+
+def _set_deepl_key(path: Path, value: str) -> bool:
+    if not value or len(value) > 256 or any(ord(char) < 33 or ord(char) > 126 for char in value):
+        return False
+    _private_directory(path.parent)
+    if os.path.lexists(path) and not _owned_regular_file(path):
+        return False
+    descriptor, temporary = tempfile.mkstemp(prefix=".deepl-key-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="ascii") as stream:
+            stream.write(value + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return True
+
+
+def _translation_response(request_id: int, target: str, status: str, count: int,
+                          error: str = "", lines: list[str] | None = None,
+                          origin: str = "deepl") -> dict[str, Any]:
+    return {"schemaVersion": 1, "requestId": request_id, "status": status,
+            "targetLanguage": target, "lines": lines if lines is not None else [""] * count,
+            "origin": origin if status == "ready" else "", "error": error}
+
+
+def _translation_valid(originals: list[str], translated: Any) -> bool:
+    return (isinstance(translated, list) and len(translated) == len(originals)
+            and all(isinstance(text, str) and len(text) <= TRANSLATION_MAX_LINE_CHARS
+                    and (source.strip() or text == "")
+                    for source, text in zip(originals, translated))
+            and (any(text.strip() for text in translated) or all(text == "" for text in translated))
+            and len(json.dumps(translated, ensure_ascii=False).encode("utf-8"))
+            <= TRANSLATION_MAX_RESULT_BYTES)
+
+
+def _translation_connect(path: Path, *, create: bool) -> sqlite3.Connection | None:
+    if path.is_symlink():
+        raise OSError("translation cache unavailable")
+    if not path.exists() and not create:
+        return None
+    if create:
+        _private_directory(path.parent)
+    if path.is_symlink() or (path.exists() and
+                             (not _owned_regular_file(path) or path.stat().st_size > 16 * 1024 * 1024)):
+        raise OSError("translation cache unavailable")
+    if path.exists():
+        _tighten_private_file(path)
+    if create and not path.exists():
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        os.close(descriptor)
+    connection = sqlite3.connect(path)
+    try:
+        if not _private_file(path):
+            raise OSError("translation cache permissions")
+        if create:
+            connection.execute("CREATE TABLE IF NOT EXISTS translations ("
+                               "cache_key TEXT PRIMARY KEY, lines_json TEXT NOT NULL, "
+                               "last_used INTEGER NOT NULL)")
+            connection.commit()
+        return connection
+    except Exception:
+        connection.close()
+        raise
+
+
+def _translation_cache_key(provider: str, song_id: str | None,
+                           originals: list[str], target: str) -> str:
+    raw = json.dumps([TRANSLATION_CONTRACT, provider, song_id, originals, target],
+                     ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _translation_cache_lookup(path: Path, key: str, originals: list[str]) -> list[str] | None:
+    connection = _translation_connect(path, create=False)
+    if connection is None:
+        return None
+    with closing(connection):
+        row = connection.execute("SELECT lines_json FROM translations WHERE cache_key = ?", (key,)).fetchone()
+    if row is None or len(row[0]) > TRANSLATION_MAX_RESULT_BYTES:
+        return None
+    try:
+        lines = json.loads(row[0])
+    except (TypeError, ValueError):
+        return None
+    return lines if _translation_valid(originals, lines) else None
+
+
+def _translation_cache_save(path: Path, key: str, lines: list[str]) -> None:
+    connection = _translation_connect(path, create=True)
+    assert connection is not None
+    with closing(connection):
+        with connection:
+            connection.execute("INSERT OR REPLACE INTO translations VALUES (?, ?, strftime('%s','now'))",
+                               (key, json.dumps(lines, ensure_ascii=False, separators=(",", ":"))))
+            connection.execute("DELETE FROM translations WHERE cache_key IN ("
+                               "SELECT cache_key FROM translations ORDER BY last_used DESC, cache_key "
+                               "LIMIT -1 OFFSET 100)")
+
+
+def _translation_cache_clear(*, count_only: bool) -> int:
+    path = _translation_cache_path()
+    if path.is_symlink():
+        raise OSError("translation cache unavailable")
+    if path.exists() and path.stat().st_size > 16 * 1024 * 1024:
+        if not _owned_regular_file(path):
+            raise OSError("translation cache unavailable")
+        if not count_only:
+            _discard_translation_cache(path)
+        return 1
+    connection = _translation_connect(path, create=False)
+    if connection is None:
+        return 0
+    with closing(connection):
+        try:
+            count = connection.execute("SELECT count(*) FROM translations").fetchone()[0]
+            if not count_only:
+                with connection:
+                    connection.execute("DELETE FROM translations")
+            return count
+        except sqlite3.DatabaseError as exc:
+            if isinstance(exc, sqlite3.OperationalError) and str(exc) != "no such table: translations":
+                raise
+            if not _owned_regular_file(path):
+                raise OSError("translation cache unavailable")
+            if count_only:
+                return 1
+    # Only a trusted, owner-owned regular generated store may be discarded.
+    _discard_translation_cache(path)
+    return 1
+
+
+async def translate_document(request: dict, *, session_factory=None, credential_path=None,
+                             cache_path=None) -> dict:
+    request_id = request.get("requestId") if isinstance(request, dict) else None
+    safe_id = request_id if type(request_id) is int and 0 <= request_id <= 2147483647 else 0
+    target = request.get("targetLanguage") if isinstance(request, dict) else None
+    safe_target = target if target in ("en", "ru", "zh-Hans") else ""
+    raw_lines = request.get("lines") if isinstance(request, dict) else None
+    count = len(raw_lines) if isinstance(raw_lines, list) and len(raw_lines) <= TRANSLATION_MAX_LINES else 0
+    invalid = _translation_response(safe_id, safe_target, "error", count, "invalid_request")
+    if (not isinstance(request, dict) or request.get("schemaVersion") != 1
+            or type(request_id) is not int or request_id < 0 or request_id > 2147483647
+            or not isinstance(target, str) or target not in ("en", "ru", "zh-Hans")
+            or request.get("sourceKind") not in ("network", "cache", "local")
+            or request.get("network") not in ("auto", "off")
+            or not isinstance(request.get("provider"), str)
+            or request.get("provider") not in (*PROVIDER_ORDER, "local")
+            or (request.get("providerSongId") is not None
+                and (not isinstance(request["providerSongId"], str)
+                     or len(request["providerSongId"]) > MAX_FIELD_CHARS))
+            or not isinstance(raw_lines, list) or len(raw_lines) > TRANSLATION_MAX_LINES
+            or any(not isinstance(line, dict) or not isinstance(line.get("text"), str)
+                   or len(line["text"]) > TRANSLATION_MAX_LINE_CHARS for line in raw_lines)):
+        return invalid
+    for line in raw_lines:
+        variants = line.get("translations", [])
+        if (not isinstance(variants, list) or len(variants) > 8
+                or any(not isinstance(item, dict)
+                       or (item.get("language") != ""
+                           and not valid_translation_language(item.get("language")))
+                       or not isinstance(item.get("text"), str)
+                       or len(item["text"]) > TRANSLATION_MAX_LINE_CHARS for item in variants)):
+            return invalid
+    try:
+        size = 0
+        for chunk in json.JSONEncoder(ensure_ascii=False).iterencode(request):
+            size += len(chunk.encode("utf-8"))
+            if size > TRANSLATION_MAX_REQUEST_BYTES:
+                return invalid
+    except (TypeError, ValueError):
+        return invalid
+    originals = [line["text"] for line in raw_lines]
+    if len(json.dumps(originals, ensure_ascii=False).encode("utf-8")) > TRANSLATION_MAX_BYTES:
+        return invalid
+    if request["sourceKind"] == "local" or request["provider"] == "local":
+        return _translation_response(safe_id, target, "unavailable", count, "local_source")
+    if not any(text.strip() for text in originals):
+        return _translation_response(safe_id, target, "unavailable", count, "empty_source")
+    provider_lines = [
+        next((item["text"] for item in line.get("translations", [])
+              if item["text"].strip() and translation_language_matches(item["language"], target)), "")
+        if line["text"].strip() else "" for line in raw_lines
+    ]
+    if (all(not source.strip() or text.strip() for source, text in zip(originals, provider_lines))
+            and _translation_valid(originals, provider_lines)):
+        return _translation_response(safe_id, target, "ready", count,
+                                     lines=provider_lines, origin="provider")
+    path = Path(cache_path) if cache_path is not None else _translation_cache_path()
+    key = _translation_cache_key(request["provider"], request.get("providerSongId"), originals, target)
+    try:
+        hit = _translation_cache_lookup(path, key, originals)
+    except sqlite3.DatabaseError as exc:
+        if isinstance(exc, sqlite3.OperationalError) and str(exc) != "no such table: translations":
+            return _translation_response(safe_id, target, "error", count, "cache_error")
+        try:
+            _discard_translation_cache(path)
+        except OSError:
+            return _translation_response(safe_id, target, "error", count, "cache_error")
+        hit = None
+    except OSError:
+        return _translation_response(safe_id, target, "error", count, "cache_error")
+    if hit is not None:
+        if not any(hit):
+            return _translation_response(safe_id, target, "unavailable", count, "same_language")
+        return _translation_response(safe_id, target, "ready", count, lines=hit)
+    if request["network"] == "off":
+        return _translation_response(safe_id, target, "unavailable", count, "offline")
+    try:
+        key_value = _read_deepl_key(Path(credential_path) if credential_path is not None
+                                    else _deepl_key_path())
+    except OSError:
+        key_value = None
+    if not key_value:
+        return _translation_response(safe_id, target, "unavailable", count, "no_key")
+    nonblank = [text for text in originals if text.strip()]
+    target_lang = {"en": "EN", "ru": "RU", "zh-Hans": "ZH-HANS"}[target]
+    try:
+        batches = _translation_batches(nonblank, target_lang)
+    except ValueError:
+        return invalid
+    if len(batches) > TRANSLATION_MAX_BATCHES:
+        return _translation_response(safe_id, target, "unavailable", count, "too_long")
+    deadline = time.monotonic() + TRANSLATION_DEADLINE_S
+    session = None
+    try:
+        session = (session_factory or new_lyrics_session)()
+        url = ("https://api-free.deepl.com" if key_value.endswith(":fx")
+               else "https://api.deepl.com") + "/v2/translate"
+        translated_values = []
+        for texts in batches:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return _translation_response(safe_id, target, "error", count, "translation_timeout")
+            body = {"text": texts, "target_lang": target_lang}
+            async with session.post(url, json=body,
+                                    headers={"Authorization": "DeepL-Auth-Key " + key_value},
+                                    timeout=min(10.0, remaining)) as response:
+                status = getattr(response, "status", 200)
+                if status in (400, 403, 429, 456):
+                    return _translation_response(safe_id, target, "error", count, f"deepl_{status}")
+                response.raise_for_status()
+                payload = await read_json_capped(
+                    response, "translation", max_bytes=TRANSLATION_MAX_RESULT_BYTES)
+            values = payload.get("translations") if isinstance(payload, dict) else None
+            if not isinstance(values, list) or len(values) != len(texts):
+                raise ValueError("translation shape")
+            for item in values:
+                value = item.get("text") if isinstance(item, dict) else None
+                if (not isinstance(value, str) or not value.strip()
+                        or len(value) > TRANSLATION_MAX_LINE_CHARS):
+                    raise ValueError("translation text")
+                detected = item.get("detected_source_language")
+                translated_values.append(
+                    "" if isinstance(detected, str) and detected.upper() == target_lang else value)
+            if time.monotonic() >= deadline:
+                return _translation_response(safe_id, target, "error", count, "translation_timeout")
+        translated = iter(translated_values)
+        result = [next(translated) if source.strip() else "" for source in originals]
+        result = ["" if value == source else value for source, value in zip(originals, result)]
+        if not _translation_valid(originals, result):
+            raise ValueError("translation result")
+    except TimeoutError:
+        return _translation_response(safe_id, target, "error", count, "translation_timeout")
+    except OSError:
+        return _translation_response(safe_id, target, "error", count, "network_error")
+    except Exception:
+        return _translation_response(safe_id, target, "error", count, "deepl_error")
+    finally:
+        if session is not None:
+            try:
+                await session.close()
+            except Exception:
+                pass  # Do not print an HTTP client's exception (it may contain the key).
+    if time.monotonic() >= deadline:
+        return _translation_response(safe_id, target, "error", count, "translation_timeout")
+    try:
+        # All-blank entries are verified same-language results, never empty service responses.
+        _translation_cache_save(path, key, result)
+    except (OSError, sqlite3.Error):
+        pass  # Translation succeeded; failure to cache must not lose this result.
+    if not any(result):
+        return _translation_response(safe_id, target, "unavailable", count, "same_language")
+    return _translation_response(safe_id, target, "ready", count, lines=result)
 
 
 def _providers() -> list[tuple[str, Any, Any]]:
     if IMPORT_ERROR is not None:
         return []
     return [
+        ("amll", fetch_amll, parse_amll),
         ("netease", fetch_netease, parse_netease),
+        ("binilyrics", fetch_binilyrics, parse_binilyrics),
         ("lrclib", fetch_lrclib, parse_lrclib),
         ("kugou", fetch_kugou, parse_kugou),
+        ("unison", fetch_unison, parse_unison),
     ]
 
 
@@ -268,8 +684,8 @@ def _ranked(artifacts: Iterable[Any], track: Any = None) -> list[Any]:
         # Evidence tuple is (0,) for unevaluated/none or
         # (1, conf_rank, similarity, neg_gap_or_-inf). Ascending key below
         # orders: evaluated above unevaluated, higher confidence first, then
-        # higher similarity, then closest known duration, then word timing,
-        # then canonical provider order.
+        # fully word-timed lyrics, higher similarity, closest known duration,
+        # and canonical provider order.
         def evidence_key(item: Any) -> tuple[Any, ...]:
             parts = keys[id(item)]
             if len(parts) == 1:
@@ -282,9 +698,9 @@ def _ranked(artifacts: Iterable[Any], track: Any = None) -> list[Any]:
                 -_timing_rank(item),
                 -evidence_key(item)[0],
                 -evidence_key(item)[1],
+                -int(_artifact_is_fully_word_timed(item)),
                 -evidence_key(item)[2],
                 evidence_key(item)[3],
-                -int(_artifact_is_fully_word_timed(item)),
                 indexed.get(str(getattr(item, "provider", "")), len(indexed)),
             )
         )
@@ -489,6 +905,15 @@ def _serialize_artifact(artifact: Any, request_id: int, track: Any, *,
             "translation": translation,
             "words": serialized_words,
         })
+        variants = []
+        for item in getattr(source_line, "translations", ()):
+            if (valid_translation_language(item.language) and isinstance(item.text, str)
+                    and item.text.strip() and len(item.text) <= TRANSLATION_MAX_LINE_CHARS):
+                variants.append({"language": item.language, "text": item.text})
+                if len(variants) == 8:
+                    break
+        if variants:
+            lines[-1]["translations"] = variants
 
     duration = getattr(artifact, "duration_s", None)
     if duration is None:
@@ -668,6 +1093,41 @@ def _merge_warnings(first: list[str], second: list[str]) -> list[str]:
 def _alias_db_path() -> Path:
     base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
     return Path(base) / "n501.karaoke" / "search_aliases.sqlite3"
+
+
+def _stage_state_path() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return Path(base) / "n501.karaoke" / "stage.json"
+
+
+def stage_state(open_state: bool | None = None) -> bool:
+    path = _stage_state_path()
+    if open_state is None:
+        try:
+            return json.loads(path.read_text(encoding="utf-8")) == {"open": True}
+        except (OSError, ValueError, UnicodeError):
+            return False
+    temporary = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not _tighten_path(path.parent, 0o700):
+            return False
+        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".stage-", suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"open": open_state}, handle)
+        if not _tighten_path(temporary, 0o600):
+            return False
+        os.replace(temporary, path)
+        temporary = None
+        return True
+    except OSError:
+        return False
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 def _alias_ensure_schema(connection: Any) -> bool:
     # Persisted alias-store schema version: accept/init version 1, reject
@@ -928,72 +1388,85 @@ async def _fetch_network(track: Any, providers: list[tuple[str, Any, Any]], sess
     completed = 0
     clean = 0
     usable = 0
-    attempts: list[dict[str, Any]] = []
-    def record(name: str, outcome: str) -> None:
-        attempts.append({"provider": name, "outcome": outcome})
+    attempts: list[tuple[int, dict[str, Any]]] = []
+    def record(index: int, name: str, outcome: str) -> None:
+        attempts.append((index, {"provider": name, "outcome": outcome}))
         if on_attempt is not None:
             on_attempt(name, {"candidate": "found", "not_found": "empty",
                               "rejected": "error"}.get(outcome, outcome))
 
-    winners: list[tuple[Any, Any]] = []
+    winners: list[tuple[int, Any, Any]] = []
+    tasks: dict[asyncio.Task[Any], tuple[int, str]] = {}
+    pending: set[asyncio.Task[Any]] = set()
     try:
-        deadline_at = time.monotonic() + max(deadline, 0.0)
-        for name, fetch, _parser in providers:
-            remaining = deadline_at - time.monotonic()
-            if remaining <= 0:
-                break
-            # Each provider is capped at min(remaining, 8s); skipped providers
-            # are absent from attempts. Only this coroutine is cancelled.
-            budget = min(remaining, PROVIDER_SUB_BUDGET_S)
-            if on_attempt is not None:
-                on_attempt(name, "query")
-            try:
-                artifact = await asyncio.wait_for(fetch(session, track, fuzzy=True), timeout=budget)
-            except (asyncio.TimeoutError, TimeoutError):
-                record(name, "timeout")
-                continue
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                record(name, "error")
-                continue
-            completed += 1
-            if artifact is None:
-                clean += 1
-                record(name, "not_found")
-                continue
-            if _confidence_rank(getattr(artifact, "confidence", "none")) == 0:
-                clean += 1
-                record(name, "not_found")
-                continue
-            usable += 1
-            doc = None
-            try:
-                doc = consider(artifact) if consider is not None else artifact
-            except InvalidPayload:
-                record(name, "rejected")
-                continue
-            except Exception:
-                record(name, "error")
-                continue
-            if doc is None:
-                record(name, "rejected")
-                continue
-            record(name, "candidate")
-            winners.append((artifact, doc))
-            # Early stop only for provider-high, fully word-timed artifacts:
-            # every line must carry valid complete word timing. Mixed
-            # documents that serialize as timing "word" because one line has
-            # words must not starve later providers.
-            if (_confidence_value(getattr(artifact, "confidence", "")) == "high"
-                    and _artifact_is_fully_word_timed(artifact)):
-                break
+        budget = min(max(deadline, 0.0), PROVIDER_SUB_BUDGET_S)
+        if budget > 0:
+            for index, (name, fetch, _parser) in enumerate(providers):
+                if on_attempt is not None:
+                    on_attempt(name, "query")
+                task = asyncio.create_task(
+                    asyncio.wait_for(fetch(session, track, fuzzy=True), timeout=budget))
+                tasks[task] = (index, name)
+                pending.add(task)
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in sorted(done, key=lambda item: tasks[item][0]):
+                    index, name = tasks[task]
+                    try:
+                        artifact = task.result()
+                    except (asyncio.TimeoutError, TimeoutError):
+                        record(index, name, "timeout")
+                        continue
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        record(index, name, "error")
+                        continue
+                    completed += 1
+                    if artifact is None or _confidence_rank(
+                            getattr(artifact, "confidence", "none")) == 0:
+                        clean += 1
+                        record(index, name, "not_found")
+                        continue
+                    usable += 1
+                    try:
+                        doc = consider(artifact) if consider is not None else artifact
+                    except InvalidPayload:
+                        record(index, name, "rejected")
+                        continue
+                    except Exception:
+                        record(index, name, "error")
+                        continue
+                    if doc is None:
+                        record(index, name, "rejected")
+                        continue
+                    record(index, name, "candidate")
+                    winners.append((index, artifact, doc))
+                # Only a provider-high, fully word-timed document can stop
+                # the search, once all earlier providers have finished.
+                cut = min((index for index, artifact, _doc in winners
+                           if _confidence_value(getattr(artifact, "confidence", "")) == "high"
+                           and _artifact_is_fully_word_timed(artifact)), default=None)
+                if cut is not None and all(tasks[task][0] > cut for task in pending):
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    pending.clear()
+                    winners = [entry for entry in winners if entry[0] <= cut]
+                    break
     finally:
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         try:
             await session.close()
         except Exception:
             pass
-    return winners, completed, clean, usable, attempts
+    winners.sort(key=lambda entry: entry[0])
+    attempts.sort(key=lambda entry: entry[0])
+    return ([(artifact, doc) for _index, artifact, doc in winners],
+            completed, clean, usable, [attempt for _index, attempt in attempts])
 
 
 def _rebuild_manual_artifact(chosen: Any, track: Any) -> Any:
@@ -1626,18 +2099,20 @@ def _clear_cache_response(request_id: int, status: str, entries: int, removed: i
 
 
 def clear_cache(request_id: int, *, count_only: bool, storage: Any = None) -> dict[str, Any]:
-    """Count or delete automatic Lyrics Cache entries; manual entries,
-    saved corrections and Timing Offsets are never touched."""
+    """Count or remove automatic lyrics and generated translation entries."""
     if IMPORT_ERROR is not None and storage is None:
         return _clear_cache_response(request_id, "provider_error", 0, 0, "helper_unavailable")
     if storage is None:
         ensure_cache_store(cache_path())
         storage = LyricsCacheStorage(cache_path(), max_entries=1000)
     try:
+        generated = _translation_cache_clear(count_only=count_only)
         if count_only:
             entries = storage.count(LyricsCacheMode.AUTO)
-            return _clear_cache_response(request_id, "ready", entries, 0, "")
-        removed = storage.clear_automatic()
+            return _clear_cache_response(request_id, "ready", entries + generated, 0, "")
+        removed = storage.clear_automatic() + generated
+    except sqlite3.OperationalError:
+        return _clear_cache_response(request_id, "provider_error", 0, 0, "cache_error")
     except Exception:
         return _clear_cache_response(request_id, "provider_error", 0, 0, "cache_delete_failed")
     return _clear_cache_response(request_id, "ready", 0, removed, "")
@@ -2038,12 +2513,19 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     clear = subparsers.add_parser("clear-cache")
     clear.add_argument("--request-id", type=int, required=True)
     clear.add_argument("--count-only", action="store_true")
+    translate = subparsers.add_parser("translate")
+    translate.add_argument("--request-id", type=int, required=True)
+    deepl_key = subparsers.add_parser("deepl-key")
+    deepl_key.add_argument("operation", choices=("set", "status", "delete"))
     offset = subparsers.add_parser("offset")
     offset.add_argument("--request-id", type=int, required=True)
     offset.add_argument("--key-json", required=True)
     amount = offset.add_mutually_exclusive_group(required=True)
     amount.add_argument("--delta-ms", type=int)
     amount.add_argument("--set-ms", type=int)
+    stage = subparsers.add_parser("stage-state")
+    stage.add_argument("--request-id", type=int, required=True)
+    stage.add_argument("--set", choices=("open", "closed"))
     return parser.parse_args(argv)
 
 
@@ -2065,6 +2547,50 @@ def main(argv: list[str] | None = None) -> int:
             raise
         print(_bounded_json(_error_response(request_id, empty_track, "provider_error", "invalid_request")))
         return 2
+    if args.action == "deepl-key":
+        path = _deepl_key_path()
+        try:
+            if args.operation == "status":
+                result = _read_deepl_key(path) is not None
+            elif args.operation == "delete":
+                if os.path.lexists(path) and not _owned_regular_file(path):
+                    raise OSError("unsafe credential")
+                path.unlink(missing_ok=True)
+                result = True
+            else:
+                raw = sys.stdin.buffer.readline(258)
+                result = (len(raw) <= 257 and raw.endswith(b"\n")
+                          and _set_deepl_key(path, raw[:-1].decode("ascii")))
+        except (OSError, UnicodeError):
+            result = False
+        print(json.dumps(result))
+        return 0 if result else 1
+    if args.action == "translate":
+        invalid = _translation_response(args.request_id if 0 <= args.request_id <= 2147483647 else 0,
+                                        "", "error", 0, "invalid_request")
+        try:
+            raw = sys.stdin.buffer.read(TRANSLATION_MAX_REQUEST_BYTES + 1)
+            if len(raw) > TRANSLATION_MAX_REQUEST_BYTES:
+                raise ValueError("request too large")
+            request = json.loads(raw.decode("utf-8"))
+            if (not isinstance(request, dict) or type(request.get("requestId")) is not int
+                    or request["requestId"] != args.request_id):
+                response = invalid
+            else:
+                response = asyncio.run(translate_document(request))
+        except (ValueError, UnicodeError, OSError, TypeError):
+            response = invalid
+        print(json.dumps(response, ensure_ascii=False, separators=(",", ":")))
+        return 0
+    if args.action == "stage-state":
+        if args.set is None:
+            opened = stage_state()
+        else:
+            written = stage_state(args.set == "open")
+            opened = args.set == "open" if written else False
+        print(json.dumps({"requestId": args.request_id, "open": opened},
+                         separators=(",", ":")))
+        return 0
     if args.action == "capabilities":
         try:
             if args.request_id < 0:

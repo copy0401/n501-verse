@@ -11,11 +11,28 @@ import zlib
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from pathlib import Path
 from types import TracebackType
 from typing import Callable, Protocol, TypeVar
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import ProxyHandler, Request, build_opener
+
+
+def _plugin_user_agent() -> str:
+    """Identify the plugin to the services that ask clients to say who they are."""
+    try:
+        manifest = Path(__file__).resolve().parents[2] / "manifest.json"
+        version = json_module.loads(manifest.read_text(encoding="utf-8"))["version"]
+    except (OSError, ValueError, KeyError, TypeError):
+        version = None
+    name = f"n501.karaoke/{version}" if isinstance(version, str) and version else "n501.karaoke"
+    return f"{name} (https://github.com/Nombah501/n501-verse)"
+
+
+#: Sent by LRCLIB, AMLL, BiniLyrics and Unison requests; the version follows
+#: the plugin manifest so it never goes stale across releases.
+USER_AGENT = _plugin_user_agent()
 
 
 class LyricsResponseContent(Protocol):
@@ -341,6 +358,7 @@ __all__ = [
     "LyricsResponseContent",
     "LyricsSession",
     "LyricsTimeout",
+    "USER_AGENT",
     "UrllibLyricsSession",
     "new_lyrics_session",
 ]

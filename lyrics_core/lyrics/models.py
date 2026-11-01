@@ -46,6 +46,14 @@ class LyricWord:
 
 
 @dataclass(frozen=True)
+class LyricTranslation:
+    """One provider translation with its explicitly declared language tag."""
+
+    language: str
+    text: str
+
+
+@dataclass(frozen=True)
 class LyricLine:
     """One timed lyric line in canonical form."""
 
@@ -57,6 +65,7 @@ class LyricLine:
     translation: str
     words: tuple[LyricWord, ...] = ()
     timing: TimingKind = TimingKind.LINE
+    translations: tuple[LyricTranslation, ...] = ()
 
     @property
     def has_word_timing(self) -> bool:

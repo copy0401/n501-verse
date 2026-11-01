@@ -7,6 +7,7 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from pathlib import Path
 from typing import Final
 
@@ -60,7 +61,7 @@ def cache_path() -> Path:
 
 
 class LyricsCacheStorage:
-    """Own synchronous SQLite operations for one validated cache database."""
+    """Own SQLite operations, closing each connection after its transaction."""
 
     def __init__(self, path: Path, *, max_entries: int) -> None:
         """Create a storage owner without opening a database connection."""
@@ -69,7 +70,7 @@ class LyricsCacheStorage:
 
     def lookup(self, provider: str, track: TrackMetadata, parser: PayloadParser) -> LyricsCacheHit | None:
         """Return one high-confidence automatic hit for a provider."""
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             rows = connection.execute(
                 "SELECT * FROM lyrics "
                 "WHERE provider = ? AND mode = ? AND schema_version = ? AND normalizer_version = ?",
@@ -104,7 +105,7 @@ class LyricsCacheStorage:
         parsers: Mapping[str, PayloadParser],
     ) -> LyricsCacheHit | None:
         """Return the best matching manual selection across known providers."""
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             rows = connection.execute(
                 "SELECT * FROM lyrics "
                 "WHERE mode = ? AND schema_version = ? AND normalizer_version = ? "
@@ -130,7 +131,7 @@ class LyricsCacheStorage:
     def search(self, query: LyricsCacheQuery) -> tuple[LyricsCacheEntry, ...]:
         """Return cache metadata in deterministic recent-use order."""
         keyword = query.keyword.strip().casefold()
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             if query.provider is None:
                 rows = connection.execute(
                     "SELECT provider, provider_song_id, title, artist, album, mode, duration_s, fetched_at, "
@@ -150,7 +151,7 @@ class LyricsCacheStorage:
 
     def get(self, key: LyricsCacheKey) -> LyricsCacheEntry | None:
         """Return one cache entry by its provider-scoped key."""
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             row = connection.execute(
                 "SELECT provider, provider_song_id, title, artist, album, mode, duration_s, fetched_at, last_accessed "
                 "FROM lyrics WHERE provider = ? AND provider_song_id = ?",
@@ -163,7 +164,7 @@ class LyricsCacheStorage:
         now = time.time()
         payload_json = json.dumps(artifact.payload, ensure_ascii=False, separators=(",", ":"))
         key = LyricsCacheKey(artifact.provider, artifact.provider_song_id)
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             existed = connection.execute(
                 "SELECT 1 FROM lyrics WHERE provider = ? AND provider_song_id = ?",
                 (key.provider, key.provider_song_id),
@@ -205,7 +206,7 @@ class LyricsCacheStorage:
         """Update one existing artifact and preserve its provider-scoped identity."""
         now = time.time()
         payload_json = json.dumps(artifact.payload, ensure_ascii=False, separators=(",", ":"))
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             cursor = connection.execute(
                 "UPDATE lyrics SET title = ?, artist = ?, album = ?, mode = ?, duration_s = ?, payload_json = ?, "
                 "fetched_at = ?, last_accessed = ?, schema_version = ?, normalizer_version = ? "
@@ -230,7 +231,7 @@ class LyricsCacheStorage:
 
     def delete(self, key: LyricsCacheKey) -> CacheDeleteResult:
         """Delete one cache entry and report whether it existed."""
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             cursor = connection.execute(
                 "DELETE FROM lyrics WHERE provider = ? AND provider_song_id = ?",
                 (key.provider, key.provider_song_id),
@@ -240,7 +241,7 @@ class LyricsCacheStorage:
 
     def delete_many(self, keys: tuple[LyricsCacheKey, ...]) -> tuple[CacheDeleteResult, ...]:
         """Delete several exact entries in one SQLite transaction."""
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             results: list[CacheDeleteResult] = []
             for key in keys:
                 cursor = connection.execute(
@@ -253,13 +254,13 @@ class LyricsCacheStorage:
 
     def clear_automatic(self) -> int:
         """Delete automatic entries only; manual (user-selected) entries stay. Returns rows removed."""
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             cursor = connection.execute("DELETE FROM lyrics WHERE mode = ?", (LyricsCacheMode.AUTO.value,))
         return cursor.rowcount
 
     def count(self, mode: LyricsCacheMode | None = None) -> int:
         """Return the number of persisted entries, optionally of one mode."""
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             if mode is None:
                 row = connection.execute("SELECT COUNT(*) AS count FROM lyrics").fetchone()
             else:
@@ -270,9 +271,13 @@ class LyricsCacheStorage:
     def _connect(self) -> sqlite3.Connection:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self._path, timeout=3.0)
-        connection.row_factory = sqlite3.Row
-        connection.executescript(_SCHEMA)
-        self._ensure_mode_column(connection)
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.executescript(_SCHEMA)
+            self._ensure_mode_column(connection)
+        except BaseException:
+            connection.close()
+            raise
         return connection
 
     @staticmethod

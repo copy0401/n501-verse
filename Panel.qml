@@ -3,7 +3,7 @@ import QtQuick
 import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
-import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "KaraokeModel.js" as KaraokeModel
 
@@ -19,7 +19,7 @@ Panel {
     readonly property string serviceState: karaokeService ? String(karaokeService.state || "idle") : "idle"
     readonly property bool ready: serviceState === "ready"
     readonly property bool vertical: bar ? bar.vertical : false
-    readonly property int barSize: bar ? bar.barSize : Style.bar.sizeHorizontal
+    readonly property int barSize: bar ? bar.barSize : Commons.Style.bar.sizeHorizontal
     readonly property string layoutMode: {
         var mode = String(setting("layoutMode", "") || "").toLowerCase()
         if (["compact", "standard", "expanded"].indexOf(mode) >= 0) return mode
@@ -117,6 +117,7 @@ Panel {
     readonly property alias barDisplayText: unsyncedBarText.text
     readonly property alias unsyncedBadgeVisible: unsyncedBadge.visible
     readonly property alias unsyncedBarVisible: unsyncedBarText.visible
+    readonly property alias translationNotice: deepLNotice
     readonly property alias renderedSeekHint: seekHintText.text
     function renderedRowTime(index) {
         var row = lyricList.itemAtIndex(index)
@@ -229,6 +230,14 @@ Panel {
     property bool offsetFlashVisible: false
     property bool showDiagnostics: false
     property bool menuOpen: false
+    property bool translationSettingsOpen: false
+    property bool deepLConsentPending: false
+    property string translationSettingsError: ""
+    readonly property string configuredTranslationMode: setting("translationMode", "Off") === "DeepL" ? "DeepL" : "Off"
+    readonly property string configuredTranslationTarget: {
+        var target = setting("targetLanguage", "Russian")
+        return target === "English" || target === "Chinese (simplified)" ? target : "Russian"
+    }
     property real wheelRemainder: 0
     readonly property var lyricDocument: karaokeService && karaokeService.document ? karaokeService.document : null
     readonly property string provenanceLabel: {
@@ -256,16 +265,16 @@ Panel {
             parts.push("Earlier Kotonoha selections could not be imported")
         return parts.join(" · ")
     }
-    // The popup surface is Color.popups.background regardless of the bar: a
+    // The popup surface is Commons.Color.popups.background regardless of the bar: a
     // transparent bar recolours bar.barForeground for the wallpaper, which
     // would make popup text unreadable on the popup's own background.
-    readonly property color panelForeground: Color.popups.text
+    readonly property color panelForeground: Commons.Color.popups.text
     readonly property color secondaryForeground: Qt.rgba(panelForeground.r, panelForeground.g,
         panelForeground.b, 0.62)
-    readonly property color barTextColor: bar ? bar.barForeground : Color.bar.text
+    readonly property color barTextColor: bar ? bar.barForeground : Commons.Color.bar.text
     readonly property color barSecondaryForeground: Qt.rgba(barTextColor.r, barTextColor.g,
         barTextColor.b, 0.62)
-    readonly property string panelFont: bar ? bar.fontFamily : Style.font.family
+    readonly property string panelFont: bar ? bar.fontFamily : Commons.Style.font.family
     readonly property string panelTiming: {
         if (karaokeService && karaokeService.timing === "none") return "Unsynced"
         if (karaokeService && karaokeService.timing === "instrumental") return "Instrumental"
@@ -274,6 +283,10 @@ Panel {
         return karaokeService && karaokeService.timing === "word" ? "Word sync" : "Line sync"
     }
     readonly property bool translationsShown: karaokeService ? karaokeService.translationsVisible !== false : true
+    readonly property string deepLStatus: karaokeService
+        ? String(karaokeService.translationStatus || "") : ""
+    readonly property bool deepLVisible: karaokeService
+        && karaokeService.targetTranslationVisible === true && root.translationsShown
     // Local file artwork only; anything remote falls back to the music glyph so
     // the panel never triggers a network image fetch.
     readonly property bool heroArtLocal: karaokeService
@@ -588,6 +601,113 @@ Panel {
         if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
             root.bar.shell.updateEntryInline(root.moduleName, copy)
     }
+    // Inline host writes replace the entire settings entry. Merge first and
+    // only configure the service after the host accepts the user's change.
+    function saveTranslationSetting(key, value) {
+        var copy = {}
+        if (root.settings && typeof root.settings === "object") {
+            for (var existing in root.settings) copy[existing] = root.settings[existing]
+        }
+        copy[key] = value
+        root.translationSettingsError = ""
+        // The host returns false for unchanged entries as well as failures.
+        // Only skip a write when the merged entry already matches locally.
+        if (root.settings && root.settings[key] === value) return true
+        try {
+            if (!root.bar || !root.bar.shell
+                    || typeof root.bar.shell.updateEntryInline !== "function"
+                    || root.bar.shell.updateEntryInline(root.moduleName, copy) !== true) {
+                root.translationSettingsError = "Could not save. Try again."
+                return false
+            }
+        } catch (error) {
+            root.translationSettingsError = "Could not save. Try again."
+            return false
+        }
+        root.settings = copy
+        return true
+    }
+
+    function cancelDeepLConsent() {
+        if (!root.deepLConsentPending) return
+        root.deepLConsentPending = false
+        root.translationSettingsError = ""
+        if (root.translationSettingsOpen) {
+            root.focusSection = "translation"
+            root.selectedIndex = 2
+            root.cursorActive = true
+            Qt.callLater(root.ensureCursorVisible)
+        }
+    }
+
+    function translationActionIds() {
+        if (!root.translationSettingsOpen) return ["settings"]
+        return root.deepLConsentPending ? ["settings", "enableDeepL", "cancelDeepL"]
+            : ["settings", "translations", "translationMode", "target", "network"]
+    }
+    function translationActionLabel(action) {
+        switch (action) {
+        case "translations": return "Translations: " + (root.setting("showTranslations", "On") === "Off" ? "Off" : "On")
+        case "translationMode": return "Translation mode: " + root.configuredTranslationMode
+        case "target": return "Target: " + root.configuredTranslationTarget
+        case "network": return "Network: " + (root.setting("networkMode", "Auto") === "Offline" ? "Offline" : "Auto")
+        case "enableDeepL": return "Enable DeepL"
+        case "cancelDeepL": return "Cancel"
+        default: return "Translation settings"
+        }
+    }
+    function activateTranslationAction(action) {
+        if (action === "settings") {
+            root.translationSettingsOpen = !root.translationSettingsOpen
+            root.deepLConsentPending = false
+            root.translationSettingsError = ""
+            root.menuOpen = false
+            root.focusSection = "translation"
+            root.selectedIndex = root.translationSettingsOpen ? 1 : 0
+            root.cursorActive = true
+            if (!root.translationSettingsOpen && root.searchMode) {
+                root.focusSection = "query"
+                root.selectedIndex = 0
+                root.focusSearchTitle()
+            } else Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+            return
+        }
+        if (!root.translationSettingsOpen) return
+        if (root.deepLConsentPending) {
+            if (action === "enableDeepL") {
+                if (!root.saveTranslationSetting("translationMode", "DeepL")) return
+            } else if (action !== "cancelDeepL") return
+            root.deepLConsentPending = false
+            root.translationSettingsError = ""
+            root.selectedIndex = 2
+            Qt.callLater(root.ensureCursorVisible)
+            return
+        }
+        switch (action) {
+        case "translations":
+            root.saveTranslationSetting("showTranslations", root.setting("showTranslations", "On") === "Off" ? "On" : "Off")
+            return
+        case "translationMode":
+            if (root.configuredTranslationMode === "DeepL") {
+                root.saveTranslationSetting("translationMode", "Off")
+            } else {
+                root.deepLConsentPending = true
+                root.translationSettingsError = ""
+                // Start on Cancel: Enter cannot accidentally grant consent twice.
+                root.selectedIndex = 2
+                Qt.callLater(root.ensureCursorVisible)
+            }
+            return
+        case "target":
+            var targets = ["English", "Russian", "Chinese (simplified)"]
+            root.saveTranslationSetting("targetLanguage", targets[(targets.indexOf(root.configuredTranslationTarget) + 1) % targets.length])
+            return
+        case "network":
+            root.saveTranslationSetting("networkMode", root.setting("networkMode", "Auto") === "Offline" ? "Auto" : "Offline")
+            return
+        }
+    }
+
 
     function secondaryAction() {
         var svc = root.karaokeService
@@ -722,6 +842,9 @@ Panel {
                 if (parts[i] !== "") enabled.push(parts[i])
             }
         } else enabled = ["netease", "lrclib", "kugou"]
+        var searchable = (svc && typeof svc.searchProviderIds === "function")
+            ? svc.searchProviderIds() : ["netease", "lrclib", "kugou"]
+        enabled = enabled.filter(function(provider) { return searchable.indexOf(provider) >= 0 })
         if (svc && svc.capabilities && Array.isArray(svc.capabilities.search)) {
             var supported = []
             for (var j = 0; j < enabled.length; j++) {
@@ -782,7 +905,7 @@ Panel {
         searchFocusTimer.restart()
         Qt.callLater(function() {
             Qt.callLater(function() {
-                if (root.searchMode) {
+                if (root.searchMode && !root.translationSettingsOpen) {
                     titleField.forceActiveFocus()
                     searchFocusTimer.restart()
                 }
@@ -816,6 +939,9 @@ Panel {
     }
 
     function openSearch() {
+        root.translationSettingsOpen = false
+        root.deepLConsentPending = false
+        root.translationSettingsError = ""
         // Seed once per search-view entry: repeated entry while already
         // searching (e.g. pressing `/` again) must not overwrite unsent
         // edits. A new track still reseeds via the seed-key comparison.
@@ -914,7 +1040,7 @@ Panel {
 
     function handleWheel(delta) {
         if (!root.offsetControlsAvailable) return
-        var outcome = Util.wheelSteps(root.wheelRemainder, Number(delta) || 0)
+        var outcome = Commons.Util.wheelSteps(root.wheelRemainder, Number(delta) || 0)
         root.wheelRemainder = outcome.remainder
         var steps = Math.trunc(outcome.steps)
         for (var i = 0; i < Math.abs(steps); i++) {
@@ -1045,7 +1171,7 @@ Panel {
             root.menuOpen = !root.menuOpen
             return
         case "stage":
-            if (root.bar && root.bar.shell) root.bar.shell.toggle(root.moduleName)
+            if (svc) svc.toggleStage()
             root.menuOpen = false
             return
         case "details":
@@ -1074,23 +1200,23 @@ Panel {
 
     // Visible sections for the current view, in navigation order.
     readonly property var visibleSections: {
+        if (root.translationSettingsOpen) return ["translation"]
         if (root.searchMode) {
             var sections = ["query", "provider"]
             if (root.searchRows.length > 0) sections.push("results")
-            sections.push("actions")
+            sections.push("actions", "translation")
             return sections
         }
-        if (root.failureVisible) return ["actions"]
+        if (root.failureVisible) return ["actions", "translation"]
         // Players without seeking expose no lyric cursor section: rows stay
         // readable, but there is nothing seekable to highlight or activate.
-        if (root.ready) return root.seekSupported ? ["actions", "lyrics"] : ["actions"]
-        // Loading, idle, and any other non-interactive state expose no cursor
-        // section: movement keys must find a concrete empty array, never
-        // undefined, so they cannot throw or consume a dead action.
-        return []
+        if (root.ready) return root.seekSupported ? ["actions", "lyrics", "translation"] : ["actions", "translation"]
+        // Loading and idle still expose the settings entry, never lyric actions.
+        return ["translation"]
     }
 
     function sectionCount(section) {
+        if (section === "translation") return root.translationActionIds().length
         if (section === "actions") return root.actionIds().length
         if (section === "lyrics") return root.karaokeService && Array.isArray(root.karaokeService.lines)
             ? root.karaokeService.lines.length : 0
@@ -1186,6 +1312,10 @@ Panel {
         root.clampSelectedIndex()
         var section = root.focusSection
         var index = root.selectedIndex
+        if (section === "translation") {
+            root.activateTranslationAction(root.translationActionIds()[index])
+            return
+        }
         if (section === "actions") {
             var ids = root.actionIds()
             if (index >= 0 && index < ids.length && root.actionEnabled(ids[index]))
@@ -1217,6 +1347,16 @@ Panel {
 
     function ensureCursorVisible() {
         if (!root.cursorActive) return
+        if (root.focusSection === "translation" && root.translationSettingsOpen && root.selectedIndex > 0) {
+            var control = translationControls.itemAt(root.selectedIndex - 1)
+            if (control) {
+                var top = control.mapToItem(translationSettingsColumn, 0, 0).y
+                translationSettingsScroll.contentY = Math.max(0, Math.min(
+                    Math.max(0, translationSettingsScroll.contentHeight - translationSettingsScroll.height),
+                    Math.max(top + control.height - translationSettingsScroll.height,
+                        Math.min(translationSettingsScroll.contentY, top))))
+            }
+        }
         if (root.focusSection === "lyrics") {
             if (lyricList.count > root.selectedIndex)
                 lyricList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
@@ -1227,6 +1367,13 @@ Panel {
     }
 
     function resetPanelCursor() {
+        root.cancelDeepLConsent()
+        if (root.translationSettingsOpen) {
+            root.focusSection = "translation"
+            root.clampSelectedIndex()
+            root.cursorActive = true
+            return
+        }
         if (root.searchMode) {
             root.focusSection = "query"
             root.selectedIndex = 0
@@ -1254,13 +1401,20 @@ Panel {
             }
             return
         }
-        root.cursorActive = false
+        root.focusSection = "translation"
+        root.selectedIndex = 0
+        root.cursorActive = true
     }
 
     // Exact panel key map: Escape closes, Tab hands panels off, Up/Down/j/k move
     // the cursor, Enter/Space activates, f follows, [ ] nudge, r retries or
     // refreshes, / searches, b returns to lyrics, x forgets the saved match.
     function handlePanelTextKey(text) {
+        if (text === "/") {
+            root.openSearch()
+            return
+        }
+        if (root.translationSettingsOpen) return
         var key = String(text || "").toLowerCase()
         if (key === "f") {
             if (root.serviceState !== "ready") return
@@ -1278,10 +1432,6 @@ Panel {
         }
         if (key === "r") {
             root.secondaryAction()
-            return
-        }
-        if (text === "/") {
-            root.openSearch()
             return
         }
         if (key === "b") {
@@ -1361,8 +1511,8 @@ Panel {
 
     component ProgressTrace: Item {
         id: trace
-        property color accentColor: Color.accent
-        property color mutedColor: Color.muted
+        property color accentColor: Commons.Color.accent
+        property color mutedColor: Commons.Color.muted
         property real progress: 0
         property bool busy: false
         property real busyPhase: 0
@@ -1437,8 +1587,8 @@ Panel {
             busy: root.serviceState === "loading"
             busyPhase: root.motionEnabled ? root.loadingPhase : 0.5
             progress: root.traceProgress
-            accentColor: Color.accent
-            mutedColor: root.bar ? root.bar.barForeground : Color.bar.text
+            accentColor: Commons.Color.accent
+            mutedColor: root.bar ? root.bar.barForeground : Commons.Color.bar.text
             property real breathOpacity: 1
             opacity: root.pauseSceneVisible ? 0.5 : root.introBreathingRunning ? breathOpacity : 1
             SequentialAnimation on breathOpacity {
@@ -1452,17 +1602,17 @@ Panel {
         Row {
             id: countdownRow
             anchors.centerIn: parent
-            width: Math.min(root.configuredWidth - Style.spacing.md * 2, 360)
-            spacing: Style.spacing.sm
+            width: Math.min(root.configuredWidth - Commons.Style.spacing.md * 2, 360)
+            spacing: Commons.Style.spacing.sm
             visible: root.countdownVisible
             opacity: root.pauseSceneVisible ? 0.5 : 1
             Text {
                 id: countdownText
                 text: root.countdownDots
                 textFormat: Text.PlainText
-                color: Color.accent
-                font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                font.pixelSize: Style.font.body
+                color: Commons.Color.accent
+                font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.body
                 anchors.verticalCenter: parent.verticalCenter
             }
             KaraokeLine {
@@ -1473,10 +1623,10 @@ Panel {
                 position: line ? line.start : 0
                 playing: false
                 wordTiming: false
-                foreground: Color.muted
-                accent: Color.accent
-                fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-                fontSize: Style.font.body
+                foreground: Commons.Color.muted
+                accent: Commons.Color.accent
+                fontFamily: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+                fontSize: Commons.Style.font.body
                 anchors.verticalCenter: parent.verticalCenter
             }
         }
@@ -1489,10 +1639,10 @@ Panel {
             visible: root.pauseSceneVisible
             text: "⏸"
             textFormat: Text.PlainText
-            color: root.bar ? root.bar.barForeground : Color.bar.text
+            color: root.bar ? root.bar.barForeground : Commons.Color.bar.text
             opacity: 0.5
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.caption
+            font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+            font.pixelSize: Commons.Style.font.caption
         }
 
         Text {
@@ -1503,11 +1653,11 @@ Panel {
                 : 1 - Math.min(1, root.karaokeService.afterLastElapsed / 0.25)
             text: root.lastVisibleLineText
             textFormat: Text.PlainText
-            color: root.bar ? root.bar.barForeground : Color.bar.text
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.body
+            color: root.bar ? root.bar.barForeground : Commons.Color.bar.text
+            font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+            font.pixelSize: Commons.Style.font.body
             elide: Text.ElideRight
-            width: Math.max(0, root.configuredWidth - Style.spacing.md * 2)
+            width: Math.max(0, root.configuredWidth - Commons.Style.spacing.md * 2)
             horizontalAlignment: Text.AlignHCenter
         }
         Rectangle {
@@ -1515,7 +1665,7 @@ Panel {
             width: 22
             height: 22
             radius: 11
-            color: Color.accent
+            color: Commons.Color.accent
             visible: root.ready && !root.vertical && root.projectionState === "after_last"
                 && root.karaokeService && root.karaokeService.afterLastElapsed < 2.5
             opacity: !root.karaokeService ? 0 : root.pauseSceneVisible ? 0.25
@@ -1534,54 +1684,54 @@ Panel {
             textFormat: Text.PlainText
             text: root.verticalGlyph
             color: root.finalFailure ? root.barSecondaryForeground
-                : (root.bar ? root.bar.barForeground : Color.bar.text)
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.body
+                : (root.bar ? root.bar.barForeground : Commons.Color.bar.text)
+            font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+            font.pixelSize: Commons.Style.font.body
             opacity: root.finalFailure ? root.failureOpacity
                 : (root.pauseSceneVisible ? 0.5 : 1)
         }
         Text {
             id: unsyncedBarText
             anchors.centerIn: parent
-            width: Math.max(0, root.configuredWidth - Style.spacing.md * 2)
+            width: Math.max(0, root.configuredWidth - Commons.Style.spacing.md * 2)
             visible: root.ready && !root.vertical && root.karaokeService
                 && (root.karaokeService.timing === "none"
                     || root.karaokeService.timing === "instrumental")
             textFormat: Text.PlainText
             text: root.titleName + (root.karaokeService
                 && root.karaokeService.timing === "instrumental" ? " · Instrumental" : "")
-            color: root.bar ? root.bar.barForeground : Color.bar.text
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.body
+            color: root.bar ? root.bar.barForeground : Commons.Color.bar.text
+            font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+            font.pixelSize: Commons.Style.font.body
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideRight
         }
         Text {
             anchors.left: glyphText.right
-            anchors.leftMargin: Style.spacing.sm
+            anchors.leftMargin: Commons.Style.spacing.sm
             anchors.verticalCenter: glyphText.verticalCenter
             visible: root.finalFailure && !root.resolutionStatusVisible && !root.vertical
             text: root.karaokeService && root.karaokeService.resolutionPhrase !== ""
                 ? root.karaokeService.resolutionPhrase : root.failureMessage
             textFormat: Text.PlainText
             color: root.barSecondaryForeground
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.caption
+            font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+            font.pixelSize: Commons.Style.font.caption
             elide: Text.ElideRight
-            width: Math.max(0, root.configuredWidth - glyphText.width - Style.spacing.md * 2)
+            width: Math.max(0, root.configuredWidth - glyphText.width - Commons.Style.spacing.md * 2)
             opacity: root.failureOpacity
         }
 
         Text {
             id: resolutionBarText
             anchors.centerIn: parent
-            width: Math.max(0, root.configuredWidth - Style.spacing.md * 2)
+            width: Math.max(0, root.configuredWidth - Commons.Style.spacing.md * 2)
             visible: root.resolutionStatusVisible && !root.vertical
             textFormat: Text.PlainText
             text: root.resolutionPhrase
-            color: root.bar ? root.bar.barForeground : Color.bar.text
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.body
+            color: root.bar ? root.bar.barForeground : Commons.Color.bar.text
+            font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+            font.pixelSize: Commons.Style.font.body
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideRight
         }
@@ -1600,7 +1750,7 @@ Panel {
                     height: resolutionBarText.height
                     textFormat: Text.PlainText
                     text: resolutionBarText.text
-                    color: Color.accent
+                    color: Commons.Color.accent
                     opacity: 0.5
                     font: resolutionBarText.font
                     horizontalAlignment: Text.AlignHCenter
@@ -1627,11 +1777,11 @@ Panel {
             visible: root.loadingSnapshotVisible && opacity > 0
             textFormat: Text.PlainText
             text: root.loadingSnapshotText
-            color: root.bar ? root.bar.barForeground : Color.bar.text
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.body
+            color: root.bar ? root.bar.barForeground : Commons.Color.bar.text
+            font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+            font.pixelSize: Commons.Style.font.body
             elide: Text.ElideRight
-            width: Math.max(0, root.configuredWidth - Style.spacing.md * 2)
+            width: Math.max(0, root.configuredWidth - Commons.Style.spacing.md * 2)
             horizontalAlignment: Text.AlignHCenter
         }
 
@@ -1642,9 +1792,9 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             textFormat: Text.PlainText
             text: "◆"
-            color: Color.accent
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.caption
+            color: Commons.Color.accent
+            font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+            font.pixelSize: Commons.Style.font.caption
             opacity: 0
             visible: lineItem.visible && root.karaokeService
                 && root.karaokeService.timing === "word" && opacity > 0
@@ -1657,20 +1807,20 @@ Panel {
             anchors.fill: parent
             // The pause and Word Sync marks live in this left gutter, so
             // they never paint over the first letter.
-            anchors.leftMargin: Math.max(Style.spacing.md,
-                2 + Math.max(pauseMark.implicitWidth, wordSyncGlyph.implicitWidth) + Style.space(3))
-            anchors.rightMargin: Style.spacing.md
+            anchors.leftMargin: Math.max(Commons.Style.spacing.md,
+                2 + Math.max(pauseMark.implicitWidth, wordSyncGlyph.implicitWidth) + Commons.Style.space(3))
+            anchors.rightMargin: Commons.Style.spacing.md
             opacity: root.isPlaying ? 1 : 0.5
             line: root.karaokeService ? root.karaokeService.currentLine : null
             position: root.karaokeService && typeof root.karaokeService.position === "number"
                 ? root.karaokeService.position : 0
             wordTiming: root.karaokeService ? root.karaokeService.timing === "word" : false
             playing: root.isPlaying
-            foreground: root.bar ? root.bar.barForeground : Color.bar.text
-            accent: Color.accent
-            muted: Color.muted
-            fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-            fontSize: Style.font.body
+            foreground: root.bar ? root.bar.barForeground : Commons.Color.bar.text
+            accent: Commons.Color.accent
+            muted: Commons.Color.muted
+            fontFamily: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+            fontSize: Commons.Style.font.body
         }
 
         NumberAnimation {
@@ -1703,6 +1853,7 @@ Panel {
     }
     onServiceStateChanged: {
         button.hideOwnTooltip()
+        root.cancelDeepLConsent()
         loadingRevealTimer.stop()
         root.loadingMotionReady = false
         if (serviceState === "idle") root.close()
@@ -1725,7 +1876,8 @@ Panel {
             root.searchMode = false
             root.showDiagnostics = false
             root.menuOpen = false
-            root.cursorActive = false
+            if (root.translationSettingsOpen) root.resetPanelCursor()
+            else root.cursorActive = false
             root.offsetWritePending = false
             root.offsetFlashVisible = false
         } else {
@@ -1740,8 +1892,14 @@ Panel {
             if (!root.ready) root.loadingHandoffPending = false
         }
     }
-    onKaraokeServiceChanged: root.deferredPushSettings()
-    onSettingsChanged: root.pushSettings()
+    onKaraokeServiceChanged: {
+        root.cancelDeepLConsent()
+        root.deferredPushSettings()
+    }
+    onSettingsChanged: {
+        root.cancelDeepLConsent()
+        root.pushSettings()
+    }
     onSearchModeChanged: {
         root.menuOpen = false
         if (root.searchMode) {
@@ -1807,7 +1965,7 @@ Panel {
         interval: 50
         repeat: false
         onTriggered: {
-            if (!root.searchMode || !root.opened) return
+            if (!root.searchMode || !root.opened || root.translationSettingsOpen) return
             titleField.forceActiveFocus()
             if (!titleField.activeFocus) restart()
         }
@@ -1817,6 +1975,10 @@ Panel {
             root.resetPanelCursor()
             if (root.searchMode) root.focusSearchTitle()
             else Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+        } else {
+            root.translationSettingsOpen = false
+            root.deepLConsentPending = false
+            root.translationSettingsError = ""
         }
     }
 
@@ -1829,16 +1991,16 @@ Panel {
         implicitWidth: action === "refresh" ? 64 : action === "search" ? 58
             : action === "earlier" || action === "later" ? 28
             : action === "reset" ? 76 : action === "menu" ? 32
-            : actionButton.implicitWidth + Style.space(8)
+            : actionButton.implicitWidth + Commons.Style.space(8)
         implicitHeight: actionButton.implicitHeight
         width: implicitWidth
         height: implicitHeight
         Rectangle {
             anchors.fill: parent
-            radius: Style.space(4)
+            radius: Commons.Style.space(4)
             color: Qt.rgba(root.panelForeground.r, root.panelForeground.g,
                 root.panelForeground.b, actionItem.selected ? 0.16 : 0.06)
-            border.color: actionItem.selected ? Color.accent
+            border.color: actionItem.selected ? Commons.Color.accent
                 : Qt.rgba(root.panelForeground.r, root.panelForeground.g,
                     root.panelForeground.b, 0.34)
             border.width: 1
@@ -1864,32 +2026,123 @@ Panel {
         open: root.opened
         focusTarget: keyCatcher
         contentWidth: popup.fittedContentWidth(root.configuredWidth, root.configuredWidth)
-        contentHeight: popup.fittedContentHeight(contentColumn.implicitHeight, 460)
+        contentHeight: popup.fittedContentHeight(root.translationSettingsOpen
+            ? translationSettingsButton.implicitHeight + contentColumn.spacing + translationSettingsColumn.implicitHeight
+            : contentColumn.implicitHeight, 460)
 
         PanelKeyCatcher {
             id: keyCatcher
             anchors.fill: parent
             // Release every key to the query editors while one holds focus
             // so typing and copy work.
-            blocked: titleField.activeFocus || artistField.activeFocus
-                || albumField.activeFocus
-            onCloseRequested: root.close()
-            onTabRequested: function(direction) { root.switchPanel(direction) }
+            blocked: !root.translationSettingsOpen && (titleField.activeFocus || artistField.activeFocus
+                || albumField.activeFocus)
+            onCloseRequested: {
+                if (root.translationSettingsOpen) root.activateTranslationAction("settings")
+                else root.close()
+            }
+            onTabRequested: function(direction) {
+                if (root.translationSettingsOpen) root.moveCursor(0, direction)
+                else root.switchPanel(direction)
+            }
             onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
             onActivateRequested: root.activateCursor()
-            onDeleteRequested: root.deleteSelected()
+            onDeleteRequested: if (!root.translationSettingsOpen) root.deleteSelected()
             onTextKey: function(text) { root.handlePanelTextKey(text) }
             Column {
                 id: contentColumn
                 width: parent.width
-                spacing: Style.space(8)
+                spacing: Commons.Style.space(8)
+                Button {
+                    id: translationSettingsButton
+                    width: parent.width
+                    text: "Translation settings"
+                    foreground: root.panelForeground
+                    fontFamily: root.panelFont
+                    selected: root.translationSettingsOpen
+                    hasCursor: root.cursorActive && root.focusSection === "translation" && root.selectedIndex === 0
+                    onClicked: root.activateTranslationAction("settings")
+                    onHovered: function(isHovered) { if (isHovered) root.setCursor("translation", 0) }
+                }
+                Flickable {
+                    id: translationSettingsScroll
+                    width: parent.width
+                    height: Math.min(translationSettingsColumn.implicitHeight,
+                        Math.max(0, popup.contentHeight - popup.verticalContentInset
+                            - translationSettingsButton.implicitHeight - contentColumn.spacing))
+                    contentHeight: translationSettingsColumn.implicitHeight
+                    contentWidth: width
+                    visible: root.translationSettingsOpen
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    onVisibleChanged: if (visible) contentY = 0
+                    Column {
+                        id: translationSettingsColumn
+                        width: translationSettingsScroll.width
+                        spacing: Commons.Style.space(8)
+                        Text {
+                            width: parent.width
+                            visible: root.deepLConsentPending
+                            textFormat: Text.PlainText
+                            text: "Enable DeepL? Full provider lyric lines are sent to DeepL if no complete matching provider or cached translation exists. You need your own key and quota; DeepL Free may retain input indefinitely. Local and embedded lyrics are never sent. Opt-in does not grant rights to provider lyrics. You are responsible for complying with the lyric source's terms."
+                            color: root.panelForeground
+                            font.family: root.panelFont
+                            font.pixelSize: Commons.Style.font.body
+                            wrapMode: Text.Wrap
+                        }
+                        Text {
+                            width: parent.width
+                            visible: root.translationSettingsError !== ""
+                            text: root.translationSettingsError
+                            textFormat: Text.PlainText
+                            color: root.panelForeground
+                            font.family: root.panelFont
+                            font.pixelSize: Commons.Style.font.caption
+                            wrapMode: Text.Wrap
+                        }
+                        Repeater {
+                            id: translationControls
+                            model: root.translationActionIds().slice(1)
+                            Button {
+                                required property string modelData
+                                required property int index
+                                width: translationSettingsColumn.width
+                                text: root.translationActionLabel(modelData)
+                                foreground: root.panelForeground
+                                fontFamily: root.panelFont
+                                fontSize: Commons.Style.font.bodySmall
+                                bordered: true
+                                hasCursor: root.cursorActive && root.focusSection === "translation"
+                                    && root.selectedIndex === index + 1
+                                onClicked: root.activateTranslationAction(modelData)
+                                onHovered: function(isHovered) { if (isHovered) root.setCursor("translation", index + 1) }
+                            }
+                        }
+                        Text {
+                            width: parent.width
+                            visible: !root.deepLConsentPending
+                            text: "DeepL is off by default. Provision your key with the secure CLI; there is no key field here. Target and visibility do not enable DeepL. Network: Auto permits lyrics lookups; Offline keeps lookups local/cache-only."
+                            textFormat: Text.PlainText
+                            color: root.secondaryForeground
+                            font.family: root.panelFont
+                            font.pixelSize: Commons.Style.font.caption
+                            wrapMode: Text.Wrap
+                        }
+                    }
+                }
+                Column {
+                    width: parent.width
+                    spacing: Commons.Style.space(8)
+                    visible: !root.translationSettingsOpen
                 Connections {
                     target: root.karaokeService
                     ignoreUnknownSignals: true
+                    function onRequestGenerationChanged() { root.cancelDeepLConsent() }
                     function onActiveLineIndexChanged() {
                         if (root.followEnabled) root.followCurrent()
                     }
                     function onDocumentChanged() {
+                        root.cancelDeepLConsent()
                         // A new document ends manual search: the saved result
                         // is now the working lyrics.
                         root.searchMode = false
@@ -1932,11 +2185,11 @@ Panel {
                     meta: root.artistName
                     detail: root.panelTiming
                     foreground: root.panelForeground
-                    fontFamily: Style.font.family
+                    fontFamily: Commons.Style.font.family
                     iconComponent: Component {
                         Item {
-                            width: Style.font.display
-                            height: Style.font.display
+                            width: Commons.Style.font.display
+                            height: Commons.Style.font.display
                             Image {
                                 anchors.fill: parent
                                 visible: root.heroArtLocal
@@ -1950,7 +2203,7 @@ Panel {
                                 textFormat: Text.PlainText
                                 text: root.musicGlyph
                                 font.family: root.panelFont
-                                font.pixelSize: Style.font.display
+                                font.pixelSize: Commons.Style.font.display
                             }
                         }
                     }
@@ -1977,7 +2230,7 @@ Panel {
                                 ? root.karaokeService.position / root.duration() : 0))
                         height: 3
                         radius: 2
-                        color: Color.accent
+                        color: Commons.Color.accent
                     }
                     Text {
                         anchors.left: parent.left
@@ -1987,7 +2240,7 @@ Panel {
                             ? KaraokeModel.formatTime(root.karaokeService.position) : "--:--"
                         color: root.secondaryForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.caption
+                        font.pixelSize: Commons.Style.font.caption
                     }
                     Text {
                         anchors.right: parent.right
@@ -1996,7 +2249,7 @@ Panel {
                         text: KaraokeModel.formatTime(root.duration())
                         color: root.secondaryForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.caption
+                        font.pixelSize: Commons.Style.font.caption
                     }
                 }
 
@@ -2006,7 +2259,7 @@ Panel {
                     textFormat: Text.PlainText
                     color: root.secondaryForeground
                     font.family: root.panelFont
-                    font.pixelSize: Style.font.body
+                    font.pixelSize: Commons.Style.font.body
                     visible: root.serviceState === "loading" && root.resolutionStatusVisible
                     horizontalAlignment: Text.AlignHCenter
                     text: root.resolutionPhrase
@@ -2014,7 +2267,7 @@ Panel {
 
                 Column {
                     width: parent.width
-                    spacing: Style.space(4)
+                    spacing: Commons.Style.space(4)
                     visible: root.serviceState === "loading" && root.resolutionStatusVisible
                         && root.resolutionTimeline.length > 0
                     Repeater {
@@ -2027,7 +2280,7 @@ Panel {
                             color: modelData.outcome === "found" || modelData.outcome === "instrumental"
                                 ? root.panelForeground : root.secondaryForeground
                             font.family: root.panelFont
-                            font.pixelSize: Style.font.caption
+                            font.pixelSize: Commons.Style.font.caption
                             horizontalAlignment: Text.AlignHCenter
                             elide: Text.ElideRight
                         }
@@ -2036,7 +2289,7 @@ Panel {
 
                 Column {
                     width: parent.width
-                    spacing: Style.space(4)
+                    spacing: Commons.Style.space(4)
                     visible: root.popupLoadingSnapshotVisible
                     Text {
                         width: parent.width
@@ -2045,7 +2298,7 @@ Panel {
                         visible: text !== ""
                         color: root.panelForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.body
+                        font.pixelSize: Commons.Style.font.body
                         horizontalAlignment: Text.AlignHCenter
                         elide: Text.ElideRight
                     }
@@ -2056,7 +2309,7 @@ Panel {
                         visible: text !== ""
                         color: root.secondaryForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.caption
+                        font.pixelSize: Commons.Style.font.caption
                         horizontalAlignment: Text.AlignHCenter
                         elide: Text.ElideRight
                     }
@@ -2066,7 +2319,7 @@ Panel {
                         text: root.loadingSnapshotText
                         color: root.secondaryForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.body
+                        font.pixelSize: Commons.Style.font.body
                         horizontalAlignment: Text.AlignHCenter
                         elide: Text.ElideRight
                     }
@@ -2085,7 +2338,7 @@ Panel {
                         busy: root.serviceState === "loading"
                         busyPhase: root.motionEnabled ? root.loadingPhase : 0.5
                         progress: root.traceProgress
-                        accentColor: Color.accent
+                        accentColor: Commons.Color.accent
                         mutedColor: root.secondaryForeground
                     }
                 }
@@ -2094,9 +2347,9 @@ Panel {
                     visible: root.opened && root.countdownStep > 0 && !root.searchMode
                     textFormat: Text.PlainText
                     text: root.countdownDots
-                    color: Color.accent
+                    color: Commons.Color.accent
                     font.family: root.panelFont
-                    font.pixelSize: Style.font.caption
+                    font.pixelSize: Commons.Style.font.caption
                     horizontalAlignment: Text.AlignHCenter
                 }
 
@@ -2105,7 +2358,7 @@ Panel {
                 Column {
                     id: failureBlock
                     width: parent.width
-                    spacing: Style.space(8)
+                    spacing: Commons.Style.space(8)
                     visible: root.failureVisible && !(root.karaokeService
                         && root.karaokeService.autoRetryPending)
                     opacity: visible ? 1 : 0
@@ -2116,7 +2369,7 @@ Panel {
                         text: root.musicGlyph
                         color: root.secondaryForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.display
+                        font.pixelSize: Commons.Style.font.display
                         horizontalAlignment: Text.AlignHCenter
                     }
                     Text {
@@ -2125,7 +2378,7 @@ Panel {
                         text: root.failureMessage
                         color: root.panelForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.body
+                        font.pixelSize: Commons.Style.font.body
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.Wrap
                     }
@@ -2137,7 +2390,7 @@ Panel {
                         text: root.failureProviderSummary
                         color: root.secondaryForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.caption
+                        font.pixelSize: Commons.Style.font.caption
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.Wrap
                     }
@@ -2175,7 +2428,7 @@ Panel {
                     Column {
                         id: failureDiagnostics
                         width: parent.width
-                        spacing: Style.space(4)
+                        spacing: Commons.Style.space(4)
                         visible: root.showDiagnostics
                         Text {
                             width: parent.width
@@ -2183,7 +2436,7 @@ Panel {
                             text: root.diagnosticText()
                             color: root.secondaryForeground
                             font.family: root.panelFont
-                            font.pixelSize: Style.font.caption
+                            font.pixelSize: Commons.Style.font.caption
                             wrapMode: Text.Wrap
                         }
                         Text {
@@ -2193,7 +2446,7 @@ Panel {
                             visible: root.providerAttemptsText !== ""
                             color: root.secondaryForeground
                             font.family: root.panelFont
-                            font.pixelSize: Style.font.caption
+                            font.pixelSize: Commons.Style.font.caption
                             wrapMode: Text.Wrap
                         }
                         Button {
@@ -2212,7 +2465,7 @@ Panel {
                     visible: root.privacyWarning !== ""
                     color: root.secondaryForeground
                     font.family: root.panelFont
-                    font.pixelSize: Style.font.caption
+                    font.pixelSize: Commons.Style.font.caption
                     wrapMode: Text.Wrap
                 }
 
@@ -2220,15 +2473,15 @@ Panel {
                 Row {
                     id: readyActions
                     anchors.horizontalCenter: parent.horizontalCenter
-                    spacing: Style.space(4)
+                    spacing: Commons.Style.space(4)
                     visible: root.serviceState === "ready" && !root.searchMode
                     PanelAction { action: "refresh" }
                     PanelAction { action: "search" }
-                    Item { width: Style.space(2); height: 1 }
+                    Item { width: Commons.Style.space(2); height: 1 }
                     PanelAction { action: "earlier"; visible: root.offsetControlsAvailable; width: visible ? implicitWidth : 0 }
                     PanelAction { action: "reset"; visible: root.offsetControlsAvailable; width: visible ? implicitWidth : 0 }
                     PanelAction { action: "later"; visible: root.offsetControlsAvailable; width: visible ? implicitWidth : 0 }
-                    Item { width: Style.space(2); height: 1 }
+                    Item { width: Commons.Style.space(2); height: 1 }
                     PanelAction { action: "menu" }
                 }
                 // The ⋯ menu floats over the lyric list under its button, so
@@ -2245,26 +2498,26 @@ Panel {
                         id: menuCard
                         visible: root.menuOpen
                         x: Math.max(0, readyActions.x + readyActions.width - width)
-                        y: -Style.space(2) - 1
-                        width: Math.min(parent.width, Math.max(menuColumn.implicitWidth, 160) + Style.space(12))
-                        height: menuColumn.implicitHeight + Style.space(12)
-                        radius: Style.space(6)
-                        color: Qt.rgba(Color.popups.background.r, Color.popups.background.g,
-                            Color.popups.background.b, 1)
+                        y: -Commons.Style.space(2) - 1
+                        width: Math.min(parent.width, Math.max(menuColumn.implicitWidth, 160) + Commons.Style.space(12))
+                        height: menuColumn.implicitHeight + Commons.Style.space(12)
+                        radius: Commons.Style.space(6)
+                        color: Qt.rgba(Commons.Color.popups.background.r, Commons.Color.popups.background.g,
+                            Commons.Color.popups.background.b, 1)
                         border.width: 1
                         border.color: Qt.rgba(root.panelForeground.r, root.panelForeground.g,
                             root.panelForeground.b, 0.34)
                         Column {
                             id: menuColumn
                             anchors.centerIn: parent
-                            spacing: Style.space(4)
+                            spacing: Commons.Style.space(4)
                             Repeater {
                                 model: root.serviceState === "ready" && root.menuOpen && !root.searchMode
                                     ? root.actionIds().slice(root.actionIds().indexOf("menu") + 1) : []
                                 PanelAction {
                                     required property string modelData
                                     action: modelData
-                                    width: menuCard.width - Style.space(12)
+                                    width: menuCard.width - Commons.Style.space(12)
                                 }
                             }
                         }
@@ -2276,7 +2529,7 @@ Panel {
                 // forget/remove action remains enabled for retry.
                 Column {
                     width: parent.width
-                    spacing: Style.space(4)
+                    spacing: Commons.Style.space(4)
                     visible: root.forgetFailureVisible
                     Text {
                         width: parent.width
@@ -2284,7 +2537,7 @@ Panel {
                         text: root.forgetFailureMessage
                         color: root.panelForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.body
+                        font.pixelSize: Commons.Style.font.body
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.Wrap
                     }
@@ -2297,7 +2550,7 @@ Panel {
 
                 Column {
                     width: parent.width
-                    spacing: Style.space(4)
+                    spacing: Commons.Style.space(4)
                     visible: root.showDiagnostics && root.serviceState === "ready" && !root.searchMode
                     Text {
                         id: matchedDetail
@@ -2306,8 +2559,8 @@ Panel {
                         textFormat: Text.PlainText
                         text: root.matchedText
                         color: root.secondaryForeground
-                        font.family: Style.font.family
-                        font.pixelSize: Style.font.caption
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.caption
                         wrapMode: Text.Wrap
                     }
                     Text {
@@ -2316,8 +2569,8 @@ Panel {
                         textFormat: Text.PlainText
                         text: "Community lyrics · personal display only"
                         color: root.secondaryForeground
-                        font.family: Style.font.family
-                        font.pixelSize: Style.font.caption
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.caption
                     }
                     Text {
                         width: parent.width
@@ -2325,7 +2578,7 @@ Panel {
                         text: root.diagnosticText()
                         color: root.secondaryForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.caption
+                        font.pixelSize: Commons.Style.font.caption
                         wrapMode: Text.Wrap
                     }
                     Text {
@@ -2335,7 +2588,7 @@ Panel {
                         visible: root.providerAttemptsText !== ""
                         color: root.secondaryForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.caption
+                        font.pixelSize: Commons.Style.font.caption
                         wrapMode: Text.Wrap
                     }
                     Button {
@@ -2353,15 +2606,15 @@ Panel {
                         && root.karaokeService.timing === "none"
                     text: "Unsynced"
                     textFormat: Text.PlainText
-                    color: Color.accent
+                    color: Commons.Color.accent
                     font.family: root.panelFont
-                    font.pixelSize: Style.font.caption
+                    font.pixelSize: Commons.Style.font.caption
                     horizontalAlignment: Text.AlignHCenter
                 }
                 Column {
                     id: instrumentalState
                     width: parent.width
-                    spacing: Style.space(4)
+                    spacing: Commons.Style.space(4)
                     visible: root.ready && !root.searchMode && root.karaokeService
                         && root.karaokeService.timing === "instrumental"
                     Text {
@@ -2370,7 +2623,7 @@ Panel {
                         textFormat: Text.PlainText
                         color: root.panelForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.body
+                        font.pixelSize: Commons.Style.font.body
                         horizontalAlignment: Text.AlignHCenter
                     }
                     Text {
@@ -2379,10 +2632,28 @@ Panel {
                         textFormat: Text.PlainText
                         color: root.secondaryForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.caption
+                        font.pixelSize: Commons.Style.font.caption
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.Wrap
                     }
+                }
+
+                Text {
+                    id: deepLNotice
+                    width: parent.width
+                    visible: root.serviceState === "ready" && !root.searchMode
+                        && (root.deepLVisible || root.deepLStatus !== "")
+                    textFormat: Text.PlainText
+                    text: root.deepLVisible
+                        ? (root.karaokeService.translationOrigin === "provider"
+                            ? root.karaokeService.providerLabel(root.karaokeService.provider) + " · provider translation"
+                            : "DeepL · machine translation")
+                        : root.deepLStatus
+                    color: root.secondaryForeground
+                    font.family: root.panelFont
+                    font.pixelSize: Commons.Style.font.caption
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
                 }
 
 
@@ -2394,7 +2665,7 @@ Panel {
                         && root.karaokeService.timing !== "instrumental"
                     clip: true
                     model: root.karaokeService ? root.karaokeService.lines : []
-                    spacing: Style.space(7)
+                    spacing: Commons.Style.space(7)
                     // Edge fades: a row cut by the list edge (e.g. the
                     // previous line's timestamp under the actions) fades out
                     // instead of showing as a stray fragment.
@@ -2402,24 +2673,24 @@ Panel {
                         parent: lyricList
                         z: 1
                         anchors { left: parent.left; right: parent.right; top: parent.top }
-                        height: Style.space(18)
+                        height: Commons.Style.space(18)
                         visible: !lyricList.atYBeginning
                         gradient: Gradient {
-                            GradientStop { position: 0; color: Color.popups.background }
-                            GradientStop { position: 1; color: Qt.rgba(Color.popups.background.r,
-                                Color.popups.background.g, Color.popups.background.b, 0) }
+                            GradientStop { position: 0; color: Commons.Color.popups.background }
+                            GradientStop { position: 1; color: Qt.rgba(Commons.Color.popups.background.r,
+                                Commons.Color.popups.background.g, Commons.Color.popups.background.b, 0) }
                         }
                     }
                     Rectangle {
                         parent: lyricList
                         z: 1
                         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-                        height: Style.space(18)
+                        height: Commons.Style.space(18)
                         visible: !lyricList.atYEnd
                         gradient: Gradient {
-                            GradientStop { position: 0; color: Qt.rgba(Color.popups.background.r,
-                                Color.popups.background.g, Color.popups.background.b, 0) }
-                            GradientStop { position: 1; color: Color.popups.background }
+                            GradientStop { position: 0; color: Qt.rgba(Commons.Color.popups.background.r,
+                                Commons.Color.popups.background.g, Commons.Color.popups.background.b, 0) }
+                            GradientStop { position: 1; color: Commons.Color.popups.background }
                         }
                     }
                     boundsBehavior: Flickable.StopAtBounds
@@ -2452,7 +2723,7 @@ Panel {
                         Column {
                             id: rowColumn
                             width: parent.width
-                            spacing: Style.space(2)
+                            spacing: Commons.Style.space(2)
 
                             Text {
                                 id: staticLine
@@ -2462,8 +2733,8 @@ Panel {
                                 textFormat: Text.PlainText
                                 text: rowItem.modelData.text || ""
                                 color: root.secondaryForeground
-                                font.family: Style.font.family
-                                font.pixelSize: Math.round(Style.font.body * root.lyricScale)
+                                font.family: Commons.Style.font.family
+                                font.pixelSize: Math.round(Commons.Style.font.body * root.lyricScale)
                                 horizontalAlignment: Text.AlignHCenter
                                 wrapMode: Text.Wrap
                             }
@@ -2488,8 +2759,8 @@ Panel {
                                     playing: root.isPlaying
                                     foreground: root.panelForeground
                                     muted: root.secondaryForeground
-                                    fontFamily: Style.font.family
-                                    fontSize: Math.round(Style.font.body * root.lyricScale)
+                                    fontFamily: Commons.Style.font.family
+                                    fontSize: Math.round(Commons.Style.font.body * root.lyricScale)
                                 }
                             }
 
@@ -2501,8 +2772,8 @@ Panel {
                                 textFormat: Text.PlainText
                                 text: rowItem.modelData ? String(rowItem.modelData.translation || "") : ""
                                 color: root.secondaryForeground
-                                font.family: Style.font.family
-                                font.pixelSize: Math.round(Style.font.caption * root.lyricScale)
+                                font.family: Commons.Style.font.family
+                                font.pixelSize: Math.round(Commons.Style.font.caption * root.lyricScale)
                                 horizontalAlignment: Text.AlignHCenter
                                 wrapMode: Text.Wrap
                             }
@@ -2515,7 +2786,7 @@ Panel {
                                 text: KaraokeModel.formatTime(Number(rowItem.modelData.start))
                                 color: root.secondaryForeground
                                 font.family: root.panelFont
-                                font.pixelSize: Style.font.caption
+                                font.pixelSize: Commons.Style.font.caption
                                 horizontalAlignment: Text.AlignHCenter
                             }
                         }
@@ -2539,7 +2810,7 @@ Panel {
                     text: root.seekHint
                     color: root.secondaryForeground
                     font.family: root.panelFont
-                    font.pixelSize: Style.font.caption
+                    font.pixelSize: Commons.Style.font.caption
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
                 }
@@ -2548,7 +2819,7 @@ Panel {
                 Column {
                     id: offsetBlock
                     width: parent.width
-                    spacing: Style.space(4)
+                    spacing: Commons.Style.space(4)
                     visible: root.serviceState === "ready" && !root.searchMode
                         && root.karaokeService.timing !== "none"
                         && root.karaokeService.timing !== "instrumental"
@@ -2558,9 +2829,9 @@ Panel {
                         textFormat: Text.PlainText
                         text: "Timing offset saved"
                         visible: root.offsetFlashVisible
-                        color: Color.accent
+                        color: Commons.Color.accent
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.caption
+                        font.pixelSize: Commons.Style.font.caption
                         horizontalAlignment: Text.AlignHCenter
                     }
                     Text {
@@ -2570,7 +2841,7 @@ Panel {
                         visible: root.karaokeService && root.karaokeService.offsetError !== ""
                         color: root.secondaryForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.caption
+                        font.pixelSize: Commons.Style.font.caption
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.Wrap
                     }
@@ -2581,7 +2852,7 @@ Panel {
                         visible: !root.offsetControlsAvailable
                         color: root.secondaryForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.caption
+                        font.pixelSize: Commons.Style.font.caption
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.Wrap
                     }
@@ -2591,7 +2862,7 @@ Panel {
                 Column {
                     id: searchView
                     width: parent.width
-                    spacing: Style.space(6)
+                    spacing: Commons.Style.space(6)
                     visible: root.searchMode
                     Text {
                         width: parent.width
@@ -2599,7 +2870,7 @@ Panel {
                         text: "Manual search"
                         color: root.panelForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.body
+                        font.pixelSize: Commons.Style.font.body
                         font.bold: true
                     }
                     TextField {
@@ -2685,13 +2956,13 @@ Panel {
                     }
                     Row {
                         width: parent.width
-                        spacing: Style.space(8)
+                        spacing: Commons.Style.space(8)
                         Text {
                             textFormat: Text.PlainText
                             text: "Provider: " + root.activeSearchProvider
                             color: root.panelForeground
                             font.family: root.panelFont
-                            font.pixelSize: Style.font.body
+                            font.pixelSize: Commons.Style.font.body
                             anchors.verticalCenter: parent.verticalCenter
                         }
                         Button {
@@ -2711,7 +2982,7 @@ Panel {
                         visible: root.searchSupportHint !== ""
                         color: root.secondaryForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.caption
+                        font.pixelSize: Commons.Style.font.caption
                         wrapMode: Text.Wrap
                     }
                     Text {
@@ -2721,13 +2992,13 @@ Panel {
                         visible: root.searchOfflineHint !== ""
                         color: root.secondaryForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.caption
+                        font.pixelSize: Commons.Style.font.caption
                         wrapMode: Text.Wrap
                     }
                     Flow {
                         id: searchActions
                         width: parent.width
-                        spacing: Style.space(6)
+                        spacing: Commons.Style.space(6)
                         Repeater {
                             model: root.searchMode ? root.actionIds() : []
                             Button {
@@ -2749,12 +3020,12 @@ Panel {
                         visible: root.karaokeService && root.karaokeService.searchState === "loading"
                         color: root.secondaryForeground
                         font.family: root.panelFont
-                        font.pixelSize: Style.font.body
+                        font.pixelSize: Commons.Style.font.body
                         horizontalAlignment: Text.AlignHCenter
                     }
                     Column {
                         width: parent.width
-                        spacing: Style.space(6)
+                        spacing: Commons.Style.space(6)
                         visible: root.karaokeService
                             && (root.karaokeService.searchState === "not_found"
                                 || root.karaokeService.searchState === "provider_error")
@@ -2765,7 +3036,7 @@ Panel {
                                 ? root.failureCopy(root.karaokeService.searchError).message : ""
                             color: root.panelForeground
                             font.family: root.panelFont
-                            font.pixelSize: Style.font.body
+                            font.pixelSize: Commons.Style.font.body
                             horizontalAlignment: Text.AlignHCenter
                             wrapMode: Text.Wrap
                         }
@@ -2781,14 +3052,14 @@ Panel {
                         height: Math.min(220, contentHeight)
                         clip: true
                         model: root.searchRows
-                        spacing: Style.space(4)
+                        spacing: Commons.Style.space(4)
                         boundsBehavior: Flickable.StopAtBounds
                         delegate: Item {
                             id: resultItem
                             required property var modelData
                             required property int index
                             width: resultsList.width
-                            height: resultColumn.implicitHeight + Style.space(8)
+                            height: resultColumn.implicitHeight + Commons.Style.space(8)
                             CursorSurface {
                                 anchors.fill: parent
                                 hasCursor: root.cursorActive && root.focusSection === "results"
@@ -2798,7 +3069,7 @@ Panel {
                                 id: resultColumn
                                 width: parent.width
                                 anchors.verticalCenter: parent.verticalCenter
-                                spacing: Style.space(2)
+                                spacing: Commons.Style.space(2)
                                 Text {
                                     width: parent.width
                                     textFormat: Text.PlainText
@@ -2807,7 +3078,7 @@ Panel {
                                             ? " — " + resultItem.modelData.artist : "")
                                     color: root.panelForeground
                                     font.family: root.panelFont
-                                    font.pixelSize: Style.font.body
+                                    font.pixelSize: Commons.Style.font.body
                                     elide: Text.ElideRight
                                 }
                                 Text {
@@ -2816,7 +3087,7 @@ Panel {
                                     text: root.resultMetaText(resultItem.modelData)
                                     color: root.secondaryForeground
                                     font.family: root.panelFont
-                                    font.pixelSize: Style.font.caption
+                                    font.pixelSize: Commons.Style.font.caption
                                     elide: Text.ElideRight
                                 }
                             }
@@ -2828,6 +3099,7 @@ Panel {
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -2841,7 +3113,7 @@ Panel {
         function hide(): void { root.close() }
         function toggle(): void { root.toggle() }
         function stage(): void {
-            if (root.bar && root.bar.shell) root.bar.shell.toggle(root.moduleName)
+            if (root.karaokeService) root.karaokeService.toggleStage()
         }
         function search(): void { root.openSearch(); root.open() }
     }

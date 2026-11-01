@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from ..async_task import create_owned_task
 from .artifact import LyricsArtifact
 from .artist_grammar import primary_artist
-from .http import LyricsHttpError, LyricsSession, LyricsTimeout
+from .http import USER_AGENT, LyricsHttpError, LyricsSession, LyricsTimeout
 from .lrc_parser import MAX_LINES, parse_lrc
 from .match import Candidate, MatchEvidence, TrackMetadata, best_match, evaluate_match, query_variants
 from .models import LyricLine, TimingKind
@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 GET_URL = "https://lrclib.net/api/get"
 SEARCH_URL = "https://lrclib.net/api/search"
-HEADERS = {"User-Agent": "n501.karaoke/0.4.0 (https://github.com/Nombah501/n501-verse)"}
+HEADERS = {"User-Agent": USER_AGENT}
 # lrclib's backend is routinely slow (measured 7-12s round trips, occasional
 # 502s), so it needs a much longer budget than netease or it times out on every
 # request and the whole source looks dead. This runs off the UI thread, so

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 
 
 from .artifact import LyricsArtifact
@@ -188,16 +188,17 @@ async def fetch_artifact_for_song_id(
     )
 
 
-async def fetch_artifact(
+async def fetch_matched(
     session: LyricsSession,
     track: TrackMetadata,
+    fetch_match: Callable[[LyricsSession, MatchEvidence], Awaitable[LyricsArtifact | None]],
     *,
     fuzzy: bool = False,
+    max_fetches: int = 6,
 ) -> LyricsArtifact | None:
     # A single budget for lyric downloads across HIGH and lower-confidence
     # candidates, so a popular title with a pile of UGC re-uploads (all scoring the
     # same) can't fan out into dozens of separate 6s-timeout fetches.
-    max_fetches = 6
     attempted_song_ids: set[str] = set()
 
     async def try_fetch(match: MatchEvidence) -> LyricsArtifact | None:
@@ -205,7 +206,7 @@ async def fetch_artifact(
         if song_id in attempted_song_ids or len(attempted_song_ids) >= max_fetches:
             return None
         attempted_song_ids.add(song_id)
-        return await _artifact_for_match(session, match)
+        return await fetch_match(session, match)
 
     medium_matches: dict[str, MatchEvidence] = {}
     seen: list[Candidate] = []
@@ -236,6 +237,15 @@ async def fetch_artifact(
     # it under a name the search never reached, and those want opposite fixes.
     logger.debug("netease refused %r: %s", track.title, nearest_miss(seen, track, fuzzy=fuzzy))
     return None
+
+
+async def fetch_artifact(
+    session: LyricsSession,
+    track: TrackMetadata,
+    *,
+    fuzzy: bool = False,
+) -> LyricsArtifact | None:
+    return await fetch_matched(session, track, _artifact_for_match, fuzzy=fuzzy)
 
 
 #: How many readings are searched at once once the reported one has missed. The
