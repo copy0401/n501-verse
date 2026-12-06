@@ -78,7 +78,24 @@ Among network results with the same match confidence, fully word-timed lyrics wi
 
 A real lookup of a track with no local lyrics, captured at real speed in the gruvbox theme.
 
-Found the wrong song? Middle-click opens Manual Search: query one provider, then pin the exact result or forget it later. Unsynced candidates appear below timed ones, marked "unsynced"; a pinned Unsynced choice stays available offline and takes precedence over automatic results.
+### Automatic resolution, step by step
+
+Automatic resolution runs whenever the tracked song changes, and again on Refresh or retry. Each run walks these steps in order; the panel's **Details** view lists the outcome of every step:
+
+1. **Local lyrics.** A sidecar `.lrc` next to a local audio file wins first, then lyrics embedded in the audio tags (`python-mutagen`). Local lyrics with timestamps finish resolution immediately — no cache lookup, no network. Untimed local text is only a fallback: resolution continues so a timed result can replace it, and the untimed text is shown (as **Unsynced**) only if nothing timed is found anywhere. Streaming playback has no local file and skips this step.
+2. **Saved correction.** If you pinned a result in Manual Search (below), its manual cache entry is returned here. A saved correction outranks the automatic cache and providers, and works offline.
+3. **Lyrics Cache.** Manual entries are checked first, then automatic entries. A timed hit returns without any network lookup. An untimed or Instrumental cache hit also returns immediately, unless untimed local lyrics exist — then the search continues for something timed. Refresh skips automatic entries (manual pins still apply) and repeats the network steps.
+4. **Network** (Auto mode only). All enabled providers — AMLL, NetEase, BiniLyrics, LRCLIB, Kugou, Unison — are queried **in parallel** using only the track's title, artist, album and duration; only that metadata leaves the machine (see Privacy). Each provider gets up to 8 seconds within a 25-second overall deadline; providers that time out, fail, or return only matches the evidence scorer rates `none` are passed over. Turning a provider off excludes it here, and with Network = Offline this step is skipped entirely.
+5. **Ranking.** Remaining candidates are ordered by: timed results before Unsynced before Instrumental; higher match confidence (`high` before `medium`; `none` is discarded); fully word-timed before line-timed; closer title/artist/album similarity; closer duration; and finally the source order AMLL, NetEase, BiniLyrics, LRCLIB, Kugou, Unison. As soon as an earlier source has returned a high-confidence, fully word-timed result and every earlier source has finished, later still-running queries are cancelled. The winner is written to the automatic Lyrics Cache when its confidence is `high`; a `medium`-confidence winner is shown but re-queried next time.
+6. **Fallbacks.** If no timed result exists, the best untimed text wins (local first, then cached or provider untimed), then an Instrumental result, then Not found — or a provider error when every source failed.
+
+### Manual Search
+
+Found the wrong song, or no timed lyrics? Open Manual Search with the panel's **Search** button, by middle-clicking the bar widget, or by pressing `/` in the panel. The title/artist/album fields start from the current track and can be edited — only this metadata is sent to the chosen provider.
+
+- Search queries **one provider at a time**; cycle with the provider button between NetEase, LRCLIB and Kugou (the three providers that support search; 20-second timeout). Manual Search is unavailable while Network = Offline.
+- Up to 10 results are listed: timed results first, untimed ones below, marked `unsynced`. Selecting a result fetches that exact song and pins it — stored as a manual cache entry plus a saved correction for this track's identity, so later plays return it at step 2 above, including offline, instead of repeating automatic resolution. Pinning an untimed result likewise stays available offline and takes precedence over automatic results.
+- **Forget** (in the panel's **⋯** menu) removes the pin and returns the track to automatic resolution. If a pinned manual entry is ever evicted from the cache, Auto mode re-queries the pinned provider for the exact song id before falling back to ordinary resolution.
 
 ## Timing you can trust
 
