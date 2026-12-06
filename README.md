@@ -49,7 +49,7 @@ The plugin runs inside `omarchy-shell` as unsandboxed QML/Python code. Review th
 - Omarchy with third-party plugin support.
 - An active media player exposed through Omarchy's selected media service.
 - The system `/usr/bin/python3`.
-- Optional: `python-mutagen` to read lyrics embedded in audio tags. Sidecar `.lrc` files work without it.
+- Optional: `python-mutagen` to read lyrics embedded in audio tags. Sidecar `.lrc` files work without it. On Omarchy (Arch): `sudo pacman -S python-mutagen`.
 
 No separate `playerctl` reader, player-specific integration, credentials, or other lyrics application are required.
 
@@ -239,7 +239,7 @@ Kotonoha is no longer needed: on first use, 0.4 and later copy your hand-picked 
 
 ### Lyrics in audio tags are ignored
 
-Install `python-mutagen`. The panel's **⋯ → Details** view reports `embedded tags: unavailable` while it is missing.
+Install `python-mutagen` (on Omarchy/Arch: `sudo pacman -S python-mutagen`). The panel's **⋯ → Details** view reports `embedded tags: unavailable` while it is missing. No shell restart is needed.
 
 ## Verification
 
