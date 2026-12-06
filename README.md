@@ -172,7 +172,8 @@ The IPC target is `n501.karaoke`. `omarchy-shell n501.karaoke toggle` opens or c
 - **Unison** — Better Lyrics community-synced lyrics (TTML or LRC); entry quality varies.
 - **Translations** — show or hide translation lines; Off also prevents DeepL requests.
 - **Translation track** — Off by default. DeepL mode first uses a complete provider translation explicitly labelled in your target language; otherwise it sends the selected provider's full lyric lines to DeepL automatically in Auto mode, using your own API key. This is a separate opt-in from showing a translation.
-- **Translation target language** — English, Russian (default), or simplified Chinese. The original words and their timing stay unchanged.
+- **Translation target language** — English, Russian (default), simplified Chinese, or traditional Chinese. The original words and their timing stay unchanged. Traditional Chinese prefers a provider translation explicitly labelled `zh-Hant`; otherwise the DeepL path asks for simplified Chinese and converts the result with the local script table.
+- **Lyrics script** — Auto (default), Traditional, or Simplified. Converts the main lyric text itself, in the bar, panel and Stage, without changing timestamps or word spans: Traditional turns Simplified lines into Traditional, Simplified turns Traditional lines into Simplified, and lines already in the other script or in another language are left untouched. The conversion is local, uses the plugin's built-in single-character OpenCC-derived table (best-effort for one-to-many forms), and never contacts DeepL or any provider.
 - **Motion** — animate waves, the countdown, and the search shimmer. With motion off, states are shown statically; timestamp progress and word fill remain.
 
 Provider availability, timing, rights, and correctness are not guaranteed. Network and cache documents are for personal display; lyric rights remain with their respective owners.
@@ -189,7 +190,7 @@ unset key
 "$helper" deepl-key status
 ```
 
-Click the karaoke bar widget to open its panel, then click **Translation settings** at the top (also available while loading, searching, or Not found). **Translation mode: Off** opens the privacy notice; only **Enable DeepL** confirms and saves the opt-in. **Target** cycles English → Russian → Chinese (simplified); **Translations** controls visibility and **Network** switches Auto/Offline independently. Closing the panel or cancelling the notice never enables DeepL. These controls save to the existing widget entry and preserve its other settings; no host schema editor is required.
+Click the karaoke bar widget to open its panel, then click **Translation settings** at the top (also available while loading, searching, or Not found). **Translation mode: Off** opens the privacy notice; only **Enable DeepL** confirms and saves the opt-in. **Target** cycles English → Russian → Chinese (simplified) → Chinese (traditional); **Lyrics script** cycles Auto → Traditional → Simplified; **Translations** controls visibility and **Network** switches Auto/Offline independently. Closing the panel or cancelling the notice never enables DeepL. These controls save to the existing widget entry and preserve its other settings; no host schema editor is required.
 
 A complete matching provider track takes priority over generated cache and DeepL: it needs no key or translation request and works when the lyrics document is cached in Offline mode. TTML translations retain their own explicit `xml:lang` labels through the lyrics cache; the original song's language is never used to label them. Missing, unlabelled, mismatched or incomplete provider translations follow the generated-cache/DeepL fallback. Bare `zh` does not prove simplified Chinese; `zh-Hant` is not a match for `zh-Hans`.
 
@@ -264,8 +265,11 @@ Panel.qml              Native bar widget and panel composition
 Service.qml            Playback lifecycle, lookup, correction, and offset owner
 KaraokeLine.qml        Current-line renderer
 KaraokeModel.js        Pure lyric projection logic
+HanziScript.js         Generated Simplified/Traditional display table
 bin/karaoke-lyrics     Resolver helper (one JSON document per call)
 lyrics_core/           Lyrics Core: providers, parsers, matching, cache, offsets
+tools/                 Development scripts (regenerates HanziScript.js)
+tests/                 Local regression checks
 ```
 
 ## Credits

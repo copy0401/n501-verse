@@ -33,6 +33,11 @@ Panel {
         : setting("lyricsSize", "Normal") === "Large" ? 1.2 : 1
     readonly property int configuredWidth: root.layoutMode === "compact" ? 320
         : (root.layoutMode === "expanded" ? 720 : 520)
+    // The popup has its own width floor: at Compact the 320 px bar slot is
+    // narrower than the action row plus card padding, which clipped the end
+    // buttons.
+    readonly property int panelMinWidth: 380
+    readonly property int panelWidth: Math.max(root.configuredWidth, root.panelMinWidth)
     readonly property int slotWidth: vertical ? barSize : configuredWidth
     // The slot stays visible for loading and error glyphs; only idle collapses it.
     visible: serviceState !== "idle"
@@ -236,7 +241,12 @@ Panel {
     readonly property string configuredTranslationMode: setting("translationMode", "Off") === "DeepL" ? "DeepL" : "Off"
     readonly property string configuredTranslationTarget: {
         var target = setting("targetLanguage", "Russian")
-        return target === "English" || target === "Chinese (simplified)" ? target : "Russian"
+        return target === "English" || target === "Chinese (simplified)"
+            || target === "Chinese (traditional)" ? target : "Russian"
+    }
+    readonly property string configuredLyricsScript: {
+        var script = setting("lyricsScript", "Auto")
+        return script === "Traditional" || script === "Simplified" ? script : "Auto"
     }
     property real wheelRemainder: 0
     readonly property var lyricDocument: karaokeService && karaokeService.document ? karaokeService.document : null
@@ -643,11 +653,12 @@ Panel {
     function translationActionIds() {
         if (!root.translationSettingsOpen) return ["settings"]
         return root.deepLConsentPending ? ["settings", "enableDeepL", "cancelDeepL"]
-            : ["settings", "translations", "translationMode", "target", "network"]
+            : ["settings", "translations", "script", "translationMode", "target", "network"]
     }
     function translationActionLabel(action) {
         switch (action) {
         case "translations": return "Translations: " + (root.setting("showTranslations", "On") === "Off" ? "Off" : "On")
+        case "script": return "Lyrics script: " + root.configuredLyricsScript
         case "translationMode": return "Translation mode: " + root.configuredTranslationMode
         case "target": return "Target: " + root.configuredTranslationTarget
         case "network": return "Network: " + (root.setting("networkMode", "Auto") === "Offline" ? "Offline" : "Auto")
@@ -687,6 +698,10 @@ Panel {
         case "translations":
             root.saveTranslationSetting("showTranslations", root.setting("showTranslations", "On") === "Off" ? "On" : "Off")
             return
+        case "script":
+            var scripts = ["Auto", "Traditional", "Simplified"]
+            root.saveTranslationSetting("lyricsScript", scripts[(scripts.indexOf(root.configuredLyricsScript) + 1) % scripts.length])
+            return
         case "translationMode":
             if (root.configuredTranslationMode === "DeepL") {
                 root.saveTranslationSetting("translationMode", "Off")
@@ -699,7 +714,7 @@ Panel {
             }
             return
         case "target":
-            var targets = ["English", "Russian", "Chinese (simplified)"]
+            var targets = ["English", "Russian", "Chinese (simplified)", "Chinese (traditional)"]
             root.saveTranslationSetting("targetLanguage", targets[(targets.indexOf(root.configuredTranslationTarget) + 1) % targets.length])
             return
         case "network":
@@ -2025,10 +2040,13 @@ Panel {
         bar: root.bar
         open: root.opened
         focusTarget: keyCatcher
-        contentWidth: popup.fittedContentWidth(root.configuredWidth, root.configuredWidth)
+        contentWidth: popup.fittedContentWidth(root.panelWidth, root.panelWidth)
+        // No fixed cap: the card follows its content and only the screen
+        // height limits it, so the last lyric row is never cut by the card
+        // edge. The lyric list already caps itself at 220 px.
         contentHeight: popup.fittedContentHeight(root.translationSettingsOpen
             ? translationSettingsButton.implicitHeight + contentColumn.spacing + translationSettingsColumn.implicitHeight
-            : contentColumn.implicitHeight, 460)
+            : contentColumn.implicitHeight)
 
         PanelKeyCatcher {
             id: keyCatcher
@@ -2121,7 +2139,7 @@ Panel {
                         Text {
                             width: parent.width
                             visible: !root.deepLConsentPending
-                            text: "DeepL is off by default. Provision your key with the secure CLI; there is no key field here. Target and visibility do not enable DeepL. Network: Auto permits lyrics lookups; Offline keeps lookups local/cache-only."
+                            text: "DeepL is off by default. Provision your key with the secure CLI; there is no key field here. Target and visibility do not enable DeepL. Lyrics script converts the main lyric text locally and never uses the network. Network: Auto permits lyrics lookups; Offline keeps lookups local/cache-only."
                             textFormat: Text.PlainText
                             color: root.secondaryForeground
                             font.family: root.panelFont

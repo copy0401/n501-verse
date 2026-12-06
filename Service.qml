@@ -4,6 +4,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Mpris
 import "KaraokeModel.js" as KaraokeModel
+import "HanziScript.js" as HanziScript
 
 Item {
     id: root
@@ -83,6 +84,10 @@ Item {
     property bool motionEnabled: true
     property string translationMode: "Off"
     property string targetLanguage: "ru"
+    // Auto keeps the source script; Traditional converts Simplified main
+    // lyric text locally; Simplified converts Traditional text. Timing, word
+    // spans and the original document are never changed, and no request runs.
+    property string lyricsScript: "Auto"
     property string translationStatus: ""
     property bool targetTranslationVisible: false
     property string translationOrigin: ""
@@ -186,8 +191,11 @@ Item {
         function onIsPlayingChanged() { root.syncHeldPlayer() }
     }
     readonly property string trackKey: root.currentTrackKey()
-    readonly property var lines: root.displayLines !== null ? root.displayLines
-        : (root.document && Array.isArray(root.document.lines) ? root.document.lines : [])
+    readonly property var lines: HanziScript.convertLines(
+        root.displayLines !== null ? root.displayLines
+            : (root.document && Array.isArray(root.document.lines) ? root.document.lines : []),
+        root.lyricsScript)
+    onLyricsScriptChanged: Qt.callLater(function() { root.performProjection(true) })
     readonly property string timingDetail: root.timing === "none" ? "unsynced"
         : root.timing === "instrumental" ? "instrumental"
         : KaraokeModel.timingDetail(root.lines)
@@ -464,7 +472,10 @@ Item {
         var showT = opts.showTranslations === "Off" ? "Off" : "On"
         var translationMode = opts.translationMode === "DeepL" ? "DeepL" : "Off"
         var targetLanguage = opts.targetLanguage === "English" ? "en"
-            : opts.targetLanguage === "Chinese (simplified)" ? "zh-Hans" : "ru"
+            : opts.targetLanguage === "Chinese (simplified)" ? "zh-Hans"
+            : opts.targetLanguage === "Chinese (traditional)" ? "zh-Hant" : "ru"
+        var lyricsScript = opts.lyricsScript === "Traditional" || opts.lyricsScript === "Simplified"
+            ? opts.lyricsScript : "Auto"
         var motion = root.normalizeBool(opts.motionEnabled, true)
         // Release a lookup held for the first configure one turn later. The
         // host injects the widget's `bar` before its `settings` (Bar.qml
@@ -490,7 +501,8 @@ Item {
                 && unison === root.unisonEnabled
                 && showT === root.showTranslations && motion === root.motionEnabled
                 && translationMode === root.translationMode
-                && targetLanguage === root.targetLanguage) return
+                && targetLanguage === root.targetLanguage
+                && lyricsScript === root.lyricsScript) return
         var lookupChanged = network !== root.networkMode || amll !== root.amllEnabled
             || netease !== root.neteaseEnabled || binilyrics !== root.binilyricsEnabled
             || lrclib !== root.lrclibEnabled || kugou !== root.kugouEnabled
@@ -508,6 +520,7 @@ Item {
         root.motionEnabled = motion
         root.translationMode = translationMode
         root.targetLanguage = targetLanguage
+        root.lyricsScript = lyricsScript
         if (translationChanged && !lookupChanged) root.requestTranslation()
         if (!lookupChanged) return
         root.clearSearchState()

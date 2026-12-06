@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "n501.karaoke",
   "name": "N501 Verse: Word-Synced Lyrics",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "author": "n501",
   "description": "Word-by-word karaoke lyrics right in your Omarchy bar. Finds synced lyrics automatically — local .lrc, NetEase, LRCLIB, Kugou, AMLL, BiniLyrics, Unison — works with any MPRIS player, and recolors itself with every theme.",
   "license": "MIT",
@@ -31,6 +31,7 @@
       "showTranslations": "On",
       "translationMode": "Off",
       "targetLanguage": "Russian",
+      "lyricsScript": "Auto",
       "lyricsSize": "Normal",
       "motionEnabled": true
     },
@@ -121,9 +122,17 @@
         "key": "targetLanguage",
         "type": "enum",
         "label": "Translation target language",
-        "options": ["English", "Russian", "Chinese (simplified)"],
-        "description": "Target for explicitly labelled provider translations and DeepL fallback; used only when Translation track is DeepL.",
+        "options": ["English", "Russian", "Chinese (simplified)", "Chinese (traditional)"],
+        "description": "Target for explicitly labelled provider translations and DeepL fallback; used only when Translation track is DeepL. Chinese (traditional) prefers a zh-Hant provider translation and otherwise converts DeepL's Chinese output with the local script table.",
         "defaultValue": "Russian"
+      },
+      {
+        "key": "lyricsScript",
+        "type": "enum",
+        "label": "Lyrics script",
+        "options": ["Auto", "Traditional", "Simplified"],
+        "description": "Convert the main lyric text locally without changing its timing: Traditional turns Simplified lines into Traditional, Simplified turns Traditional lines into Simplified, and Auto leaves the source script unchanged. Lines already in the other script, and non-Chinese lines, are left untouched. Uses the built-in single-character OpenCC-derived table (best-effort for one-to-many forms); no network or DeepL request is used.",
+        "defaultValue": "Auto"
       },
       {
         "key": "lyricsSize",

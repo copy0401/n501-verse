@@ -44,6 +44,7 @@ try:
     from lyrics_core.lyrics.unison import fetch_artifact as fetch_unison
     from lyrics_core.lyrics.unison import parse_payload as parse_unison
     from lyrics_core.lyrics.translation import translation_language_matches, valid_translation_language
+    from lyrics_core.lyrics.hanzi_fold import to_traditional
     from lyrics_core.lyrics.cache.models import LyricsCacheMode, LyricsCacheKey
     from lyrics_core.lyrics.cache.storage import LyricsCacheStorage, cache_path
     from lyrics_core.kotonoha_import import ensure_cache_store, ensure_offset_store
@@ -389,13 +390,13 @@ async def translate_document(request: dict, *, session_factory=None, credential_
     request_id = request.get("requestId") if isinstance(request, dict) else None
     safe_id = request_id if type(request_id) is int and 0 <= request_id <= 2147483647 else 0
     target = request.get("targetLanguage") if isinstance(request, dict) else None
-    safe_target = target if target in ("en", "ru", "zh-Hans") else ""
+    safe_target = target if target in ("en", "ru", "zh-Hans", "zh-Hant") else ""
     raw_lines = request.get("lines") if isinstance(request, dict) else None
     count = len(raw_lines) if isinstance(raw_lines, list) and len(raw_lines) <= TRANSLATION_MAX_LINES else 0
     invalid = _translation_response(safe_id, safe_target, "error", count, "invalid_request")
     if (not isinstance(request, dict) or request.get("schemaVersion") != 1
             or type(request_id) is not int or request_id < 0 or request_id > 2147483647
-            or not isinstance(target, str) or target not in ("en", "ru", "zh-Hans")
+            or not isinstance(target, str) or target not in ("en", "ru", "zh-Hans", "zh-Hant")
             or request.get("sourceKind") not in ("network", "cache", "local")
             or request.get("network") not in ("auto", "off")
             or not isinstance(request.get("provider"), str)
@@ -468,7 +469,7 @@ async def translate_document(request: dict, *, session_factory=None, credential_
     if not key_value:
         return _translation_response(safe_id, target, "unavailable", count, "no_key")
     nonblank = [text for text in originals if text.strip()]
-    target_lang = {"en": "EN", "ru": "RU", "zh-Hans": "ZH-HANS"}[target]
+    target_lang = {"en": "EN", "ru": "RU", "zh-Hans": "ZH-HANS", "zh-Hant": "ZH-HANS"}[target]
     try:
         batches = _translation_batches(nonblank, target_lang)
     except ValueError:
@@ -505,12 +506,20 @@ async def translate_document(request: dict, *, session_factory=None, credential_
                         or len(value) > TRANSLATION_MAX_LINE_CHARS):
                     raise ValueError("translation text")
                 detected = item.get("detected_source_language")
-                translated_values.append(
-                    "" if isinstance(detected, str) and detected.upper() == target_lang else value)
+                same_language = isinstance(detected, str) and detected.upper() == target_lang
+                # Chinese (traditional) asks DeepL for Simplified Chinese and
+                # applies the local script table afterwards, so its own
+                # same-language result is still useful and must not be blanked.
+                if target == "zh-Hant" and same_language:
+                    translated_values.append(value)
+                else:
+                    translated_values.append("" if same_language else value)
             if time.monotonic() >= deadline:
                 return _translation_response(safe_id, target, "error", count, "translation_timeout")
         translated = iter(translated_values)
         result = [next(translated) if source.strip() else "" for source in originals]
+        if target == "zh-Hant":
+            result = [to_traditional(value) if value.strip() else "" for value in result]
         result = ["" if value == source else value for source, value in zip(originals, result)]
         if not _translation_valid(originals, result):
             raise ValueError("translation result")

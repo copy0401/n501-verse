@@ -33,6 +33,11 @@ def translation_language_matches(language: str, target: str) -> bool:
             return all(script == "hans" for script in scripts) and not any(
                 part in ("tw", "hk", "mo") for part in parts[1:])
         return len(parts) == 2 and parts[1] in ("cn", "sg")
+    if target == "zh-Hant" and parts[0] == "zh":
+        if scripts:
+            return all(script == "hant" for script in scripts) and not any(
+                part in ("cn", "sg") for part in parts[1:])
+        return len(parts) == 2 and parts[1] in ("tw", "hk", "mo")
     return False
 
 
