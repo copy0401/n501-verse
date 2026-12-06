@@ -46,7 +46,7 @@ try:
     from lyrics_core.lyrics.translation import translation_language_matches, valid_translation_language
     from lyrics_core.lyrics.hanzi_fold import to_traditional
     from lyrics_core.lyrics.cache.models import LyricsCacheMode, LyricsCacheKey
-    from lyrics_core.lyrics.cache.storage import LyricsCacheStorage, cache_path
+    from lyrics_core.lyrics.cache.storage import DEFAULT_MAX_ENTRIES, LyricsCacheStorage, cache_path
     from lyrics_core.kotonoha_import import ensure_cache_store, ensure_offset_store
     from lyrics_core.state.track_offset_store import track_offset_path
 except (ImportError, ModuleNotFoundError) as exc:  # pragma: no cover - machine dependent
@@ -1532,7 +1532,7 @@ async def fetch_lyrics(track: Any, request_id: int, *, storage: Any = None,
     import_warnings = []
     if storage is None and IMPORT_ERROR is None:
         import_warnings = ensure_cache_store(cache_path())
-        storage = LyricsCacheStorage(cache_path(), max_entries=1000)
+        storage = LyricsCacheStorage(cache_path(), max_entries=DEFAULT_MAX_ENTRIES)
         try:
             with closing(storage._connect()):
                 pass
@@ -1692,7 +1692,7 @@ async def fetch_lyrics(track: Any, request_id: int, *, storage: Any = None,
             # The alias provider returned a clean not-found for the saved
             # song id (not malformed data): the manual cache entry backing
             # this alias is gone, most likely LRU-evicted from the shared
-            # 1000-entry cache. Fall through to ordinary resolution
+            # lyrics cache. Fall through to ordinary resolution
             # (automatic cache, then enabled providers) on the track's
             # ordinary metadata, exactly as if no alias existed. The alias
             # row itself is left in place rather than deleted. The alias
@@ -1966,7 +1966,7 @@ async def select_entry(track: Any, request_id: int, provider: str, song_id: str,
         return _error_response(request_id, track, "provider_error", "helper_unavailable")
     if storage is None and IMPORT_ERROR is None:
         warnings = _merge_warnings(warnings or [], ensure_cache_store(cache_path()))
-        storage = LyricsCacheStorage(cache_path(), max_entries=1000)
+        storage = LyricsCacheStorage(cache_path(), max_entries=DEFAULT_MAX_ENTRIES)
         try:
             with closing(storage._connect()):
                 pass
@@ -2070,7 +2070,7 @@ def forget_entry(request_id: int, provider: str, song_id: str, *,
     import_warnings = []
     if storage is None:
         import_warnings = ensure_cache_store(cache_path())
-        storage = LyricsCacheStorage(cache_path(), max_entries=1000)
+        storage = LyricsCacheStorage(cache_path(), max_entries=DEFAULT_MAX_ENTRIES)
     try:
         result = storage.delete(LyricsCacheKey(provider, song_id))
     except Exception:
@@ -2113,7 +2113,7 @@ def clear_cache(request_id: int, *, count_only: bool, storage: Any = None) -> di
         return _clear_cache_response(request_id, "provider_error", 0, 0, "helper_unavailable")
     if storage is None:
         ensure_cache_store(cache_path())
-        storage = LyricsCacheStorage(cache_path(), max_entries=1000)
+        storage = LyricsCacheStorage(cache_path(), max_entries=DEFAULT_MAX_ENTRIES)
     try:
         generated = _translation_cache_clear(count_only=count_only)
         if count_only:

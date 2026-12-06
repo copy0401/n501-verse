@@ -10,7 +10,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import quote
 
-from .lyrics.cache.storage import CACHE_SCHEMA_VERSION, LyricsCacheStorage
+from .lyrics.cache.storage import CACHE_SCHEMA_VERSION, DEFAULT_MAX_ENTRIES, LyricsCacheStorage
 from .lyrics.title_grammar import NORMALIZER_VERSION
 from .state.track_offset_store import TrackOffsetStore
 
@@ -87,7 +87,7 @@ def _import_store(dest: Path, source: Path, columns: str, table: str, predicate:
         os.close(fd)
         tmp = Path(name)
         if table == "lyrics":
-            with closing(LyricsCacheStorage(tmp, max_entries=1000)._connect()):
+            with closing(LyricsCacheStorage(tmp, max_entries=DEFAULT_MAX_ENTRIES)._connect()):
                 pass
         else:
             with closing(TrackOffsetStore._connect(tmp)) as connection:
@@ -125,7 +125,7 @@ def ensure_cache_store(dest: Path) -> list[str]:
         dest, kotonoha_cache_path(), _CACHE_COLUMNS, "lyrics",
         "WHERE mode = 'manual' AND schema_version = " + str(CACHE_SCHEMA_VERSION)
         + " AND normalizer_version = " + str(NORMALIZER_VERSION)
-        + " ORDER BY last_accessed DESC LIMIT 1000",
+        + " ORDER BY last_accessed DESC LIMIT " + str(DEFAULT_MAX_ENTRIES),
     )
 
 

@@ -28,7 +28,9 @@ from .models import (
 )
 
 CACHE_SCHEMA_VERSION = 1
-DEFAULT_MAX_ENTRIES = 1000
+# Safety cap only: far above any realistic listening history, so automatic
+# lyrics are effectively never evicted in normal use.
+DEFAULT_MAX_ENTRIES = 65535
 _CACHE_SEARCH_FIELDS: Final[tuple[str, ...]] = ("title", "artist", "album", "provider", "provider_song_id")
 
 PayloadParser = Callable[[Mapping[str, str]], tuple[LyricLine, ...]]
