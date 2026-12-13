@@ -1937,7 +1937,7 @@ Item {
             : root.errorCode === "helper_unavailable" || root.errorCode === "invalid_response"
                 || root.errorCode === "invalid_payload" ? "Lyrics helper error"
             : "Lyrics unavailable"
-        root.resolutionPhrase = reason + " · middle-click to search"
+        root.resolutionPhrase = reason
         root.resolutionVisible = true
         retryCountdownTimer.stop()
     }
